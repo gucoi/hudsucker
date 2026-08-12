@@ -57,16 +57,47 @@ impl<T> UpstreamStream for T where T: tokio::io::AsyncRead + tokio::io::AsyncWri
 
 pub type BoxedUpstreamStream = Box<dyn UpstreamStream>;
 pub type UpstreamDialFuture =
-    Pin<Box<dyn Future<Output = io::Result<BoxedUpstreamStream>> + Send + 'static>>;
+    Pin<Box<dyn Future<Output = io::Result<UpstreamConnection>> + Send + 'static>>;
+
+/// Non-sensitive route result supplied by the embedding application.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpstreamRouteMetadata {
+    pub route: String,
+    pub attempts: usize,
+}
+
+/// A route-aware upstream stream and its selected product route.
+pub struct UpstreamConnection {
+    pub stream: BoxedUpstreamStream,
+    pub route: Option<UpstreamRouteMetadata>,
+}
+
+impl UpstreamConnection {
+    pub fn new(stream: BoxedUpstreamStream) -> Self {
+        Self {
+            stream,
+            route: None,
+        }
+    }
+
+    pub fn with_route(stream: BoxedUpstreamStream, route: UpstreamRouteMetadata) -> Self {
+        Self {
+            stream,
+            route: Some(route),
+        }
+    }
+}
 
 /// Lifecycle phases emitted for route-aware CONNECT and WebSocket operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpstreamLifecyclePhase {
+    OperationStarted,
     DialStarted,
     DialSucceeded,
     DialFailed,
     RelayCompleted,
     RelayFailed,
+    Cancelled,
 }
 
 /// A bounded, non-sensitive observation of one upstream operation.
@@ -75,6 +106,7 @@ pub struct UpstreamLifecycleEvent {
     pub operation_id: u64,
     pub uri: Uri,
     pub phase: UpstreamLifecyclePhase,
+    pub route: Option<UpstreamRouteMetadata>,
     pub error_kind: Option<io::ErrorKind>,
 }
 
@@ -128,6 +160,8 @@ impl From<Response<Body>> for RequestOrResponse {
 pub struct HttpContext {
     /// Address of the client that is sending the request.
     pub client_addr: SocketAddr,
+    /// Stable identifier for this logical request within the client connection.
+    pub operation_id: u64,
 }
 
 /// Context for websocket messages.

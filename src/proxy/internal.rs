@@ -1,8 +1,8 @@
 use crate::{
     BoxedUpstreamStream, HttpContext, HttpHandler, RequestOrResponse, UpstreamDialer,
-    UpstreamLifecycleEvent, UpstreamLifecycleObserver, UpstreamLifecyclePhase, WebSocketContext,
-    WebSocketHandler,
-    body::Body,
+    UpstreamLifecycleEvent, UpstreamLifecycleObserver, UpstreamLifecyclePhase,
+    UpstreamRouteMetadata, WebSocketContext, WebSocketHandler,
+    body::{Body, BodyTerminal},
     certificate_authority::CertificateAuthority,
     rewind::{ArrayPrefix, Rewind},
     tee::Tee,
@@ -24,11 +24,11 @@ use std::{
     io,
     net::SocketAddr,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
-use tokio::{io::AsyncReadExt, net::TcpStream, task::JoinHandle};
+use tokio::{io::AsyncReadExt, net::TcpStream, sync::Notify, task::JoinHandle};
 use tokio_rustls::{LazyConfigAcceptor, StartHandshake};
 use tokio_tungstenite::{
     Connector, WebSocketStream,
@@ -65,11 +65,258 @@ fn error_is_unexpected_eof(err: &(dyn StdError + 'static)) -> bool {
     error_chain_contains::<io::Error>(err, |err| err.kind() == io::ErrorKind::UnexpectedEof)
 }
 
+fn error_chain_io_kind(err: &(dyn StdError + 'static)) -> Option<io::ErrorKind> {
+    let mut source = Some(err);
+    while let Some(error) = source {
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            return Some(error.kind());
+        }
+        source = error.source();
+    }
+    None
+}
+
 fn spawn_with_trace<T: Send + Sync + 'static>(
     fut: impl Future<Output = T> + Send + 'static,
     span: Span,
 ) -> JoinHandle<T> {
     tokio::spawn(fut.instrument(span))
+}
+
+#[derive(Default)]
+struct ConnectionTaskState {
+    active: AtomicUsize,
+    cancelled: AtomicBool,
+    changed: Notify,
+    cancellation: Notify,
+}
+
+pub(crate) struct ConnectionTaskOwner {
+    state: Arc<ConnectionTaskState>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ConnectionTaskSpawner {
+    state: Arc<ConnectionTaskState>,
+}
+
+struct ActiveTaskGuard {
+    state: Arc<ConnectionTaskState>,
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        self.state.active.fetch_sub(1, Ordering::AcqRel);
+        self.state.changed.notify_waiters();
+    }
+}
+
+impl ConnectionTaskOwner {
+    pub(crate) fn new() -> (Self, ConnectionTaskSpawner) {
+        let state = Arc::new(ConnectionTaskState::default());
+        (
+            Self {
+                state: state.clone(),
+            },
+            ConnectionTaskSpawner { state },
+        )
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::Release);
+        self.state.cancellation.notify_waiters();
+    }
+
+    pub(crate) async fn wait(&self) {
+        loop {
+            if self.state.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let changed = self.state.changed.notified();
+            if self.state.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+impl Drop for ConnectionTaskOwner {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl ConnectionTaskSpawner {
+    fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static, span: Span) {
+        self.state.active.fetch_add(1, Ordering::AcqRel);
+        let state = self.state.clone();
+        spawn_with_trace(
+            async move {
+                let _guard = ActiveTaskGuard {
+                    state: state.clone(),
+                };
+                let cancelled = async {
+                    loop {
+                        if state.cancelled.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let notified = state.cancellation.notified();
+                        if state.cancelled.load(Ordering::Acquire) {
+                            return;
+                        }
+                        notified.await;
+                    }
+                };
+                tokio::select! {
+                    _ = cancelled => {}
+                    _ = fut => {}
+                }
+            },
+            span,
+        );
+    }
+}
+
+struct OperationState {
+    observer: Option<Arc<dyn UpstreamLifecycleObserver>>,
+    operation_id: u64,
+    uri: Mutex<Uri>,
+    route: Mutex<Option<UpstreamRouteMetadata>>,
+    terminal: AtomicBool,
+}
+
+#[derive(Clone)]
+struct OperationLifecycle {
+    state: Arc<OperationState>,
+}
+
+impl OperationLifecycle {
+    fn new(
+        observer: Option<Arc<dyn UpstreamLifecycleObserver>>,
+        operation_id: u64,
+        uri: Uri,
+    ) -> Self {
+        let value = Self {
+            state: Arc::new(OperationState {
+                observer,
+                operation_id,
+                uri: Mutex::new(uri),
+                route: Mutex::new(None),
+                terminal: AtomicBool::new(false),
+            }),
+        };
+        value.emit(UpstreamLifecyclePhase::OperationStarted, None);
+        value
+    }
+
+    fn operation_id(&self) -> u64 {
+        self.state.operation_id
+    }
+
+    fn set_uri(&self, uri: Uri) {
+        if let Ok(mut current) = self.state.uri.lock() {
+            *current = uri;
+        }
+    }
+
+    fn set_route(&self, route: Option<UpstreamRouteMetadata>) {
+        if let Ok(mut current) = self.state.route.lock() {
+            *current = route;
+        }
+    }
+
+    fn emit(&self, phase: UpstreamLifecyclePhase, error_kind: Option<io::ErrorKind>) {
+        let Some(observer) = &self.state.observer else {
+            return;
+        };
+        let uri = self
+            .state
+            .uri
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_else(|_| Uri::from_static("http://invalid/"));
+        let route = self
+            .state
+            .route
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_default();
+        observer.observe(UpstreamLifecycleEvent {
+            operation_id: self.state.operation_id,
+            uri,
+            phase,
+            route,
+            error_kind,
+        });
+    }
+
+    fn finish(&self, phase: UpstreamLifecyclePhase, error_kind: Option<io::ErrorKind>) {
+        if self
+            .state
+            .terminal
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.emit(phase, error_kind);
+        }
+    }
+
+    fn completed(&self) {
+        self.finish(UpstreamLifecyclePhase::RelayCompleted, None);
+    }
+
+    fn failed(&self, error_kind: Option<io::ErrorKind>) {
+        self.finish(UpstreamLifecyclePhase::RelayFailed, error_kind);
+    }
+
+    fn observe_body(&self, body: Body, expected_len: Option<u64>) -> Body {
+        let lifecycle = self.clone();
+        body.with_terminal_observer_and_expected_len(expected_len, move |terminal| match terminal {
+            BodyTerminal::Completed => lifecycle.completed(),
+            BodyTerminal::Failed => lifecycle.failed(Some(io::ErrorKind::Other)),
+            BodyTerminal::Cancelled => lifecycle.finish(
+                UpstreamLifecyclePhase::Cancelled,
+                Some(io::ErrorKind::Interrupted),
+            ),
+        })
+    }
+}
+
+fn response_body_len(response: &Response<Body>) -> Option<u64> {
+    response
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+impl Drop for OperationState {
+    fn drop(&mut self) {
+        if !self.terminal.swap(true, Ordering::AcqRel) {
+            let uri = self
+                .uri
+                .lock()
+                .map(|value| value.clone())
+                .unwrap_or_else(|_| Uri::from_static("http://invalid/"));
+            let route = self
+                .route
+                .lock()
+                .map(|value| value.clone())
+                .unwrap_or_default();
+            if let Some(observer) = &self.observer {
+                observer.observe(UpstreamLifecycleEvent {
+                    operation_id: self.operation_id,
+                    uri,
+                    phase: UpstreamLifecyclePhase::Cancelled,
+                    route,
+                    error_kind: Some(io::ErrorKind::Interrupted),
+                });
+            }
+        }
+    }
 }
 
 pub(crate) struct InternalProxy<C, CA, H, W> {
@@ -82,6 +329,7 @@ pub(crate) struct InternalProxy<C, CA, H, W> {
     pub upstream_dialer: Option<Arc<dyn UpstreamDialer>>,
     pub upstream_lifecycle_observer: Option<Arc<dyn UpstreamLifecycleObserver>>,
     pub next_operation_id: Arc<AtomicU64>,
+    pub task_spawner: ConnectionTaskSpawner,
     pub client_addr: SocketAddr,
 }
 
@@ -102,6 +350,7 @@ where
             upstream_dialer: self.upstream_dialer.clone(),
             upstream_lifecycle_observer: self.upstream_lifecycle_observer.clone(),
             next_operation_id: self.next_operation_id.clone(),
+            task_spawner: self.task_spawner.clone(),
             client_addr: self.client_addr,
         }
     }
@@ -114,9 +363,10 @@ where
     H: HttpHandler,
     W: WebSocketHandler,
 {
-    fn context(&self) -> HttpContext {
+    fn context(&self, operation_id: u64) -> HttpContext {
         HttpContext {
             client_addr: self.client_addr,
+            operation_id,
         }
     }
 
@@ -130,60 +380,38 @@ where
         self.next_operation_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn observe(&self, event: UpstreamLifecycleEvent) {
-        if let Some(observer) = &self.upstream_lifecycle_observer {
-            observer.observe(event);
-        }
-    }
-
     async fn connect_upstream_with_operation(
         &self,
-        operation_id: u64,
+        lifecycle: &OperationLifecycle,
         scheme: Scheme,
         authority: &Authority,
     ) -> io::Result<BoxedUpstreamStream> {
         let uri = Self::upstream_uri(scheme, authority)?;
-        if operation_id != 0 {
-            self.observe(UpstreamLifecycleEvent {
-                operation_id,
-                uri: uri.clone(),
-                phase: UpstreamLifecyclePhase::DialStarted,
-                error_kind: None,
-            });
-        }
+        lifecycle.set_uri(uri.clone());
+        lifecycle.emit(UpstreamLifecyclePhase::DialStarted, None);
         if let Some(dialer) = &self.upstream_dialer {
             let result = dialer
-                .connect_with_operation(operation_id, uri.clone())
+                .connect_with_operation(lifecycle.operation_id(), uri)
                 .await;
-            if operation_id != 0 {
-                self.observe(UpstreamLifecycleEvent {
-                    operation_id,
-                    uri,
-                    phase: if result.is_ok() {
-                        UpstreamLifecyclePhase::DialSucceeded
-                    } else {
-                        UpstreamLifecyclePhase::DialFailed
-                    },
-                    error_kind: result.as_ref().err().map(io::Error::kind),
-                });
+            match result {
+                Ok(connection) => {
+                    lifecycle.set_route(connection.route);
+                    lifecycle.emit(UpstreamLifecyclePhase::DialSucceeded, None);
+                    return Ok(connection.stream);
+                }
+                Err(error) => {
+                    lifecycle.finish(UpstreamLifecyclePhase::DialFailed, Some(error.kind()));
+                    return Err(error);
+                }
             }
-            return result;
         }
 
         let result = TcpStream::connect(authority.as_ref())
             .await
             .map(|stream| Box::new(stream) as BoxedUpstreamStream);
-        if operation_id != 0 {
-            self.observe(UpstreamLifecycleEvent {
-                operation_id,
-                uri,
-                phase: if result.is_ok() {
-                    UpstreamLifecyclePhase::DialSucceeded
-                } else {
-                    UpstreamLifecyclePhase::DialFailed
-                },
-                error_kind: result.as_ref().err().map(io::Error::kind),
-            });
+        match &result {
+            Ok(_) => lifecycle.emit(UpstreamLifecyclePhase::DialSucceeded, None),
+            Err(error) => lifecycle.finish(UpstreamLifecyclePhase::DialFailed, Some(error.kind())),
         }
         result
     }
@@ -201,7 +429,13 @@ where
         mut self,
         req: Request<Incoming>,
     ) -> Result<Response<Body>, Infallible> {
-        let ctx = self.context();
+        let operation_id = self.next_operation_id();
+        let lifecycle = OperationLifecycle::new(
+            self.upstream_lifecycle_observer.clone(),
+            operation_id,
+            req.uri().clone(),
+        );
+        let ctx = self.context(operation_id);
 
         let req = match self
             .http_handler
@@ -209,14 +443,24 @@ where
             .instrument(info_span!("handle_request"))
             .await
         {
-            RequestOrResponse::Request(req) => req,
-            RequestOrResponse::Response(res) => return Ok(res),
+            RequestOrResponse::Request(req) => {
+                lifecycle.set_uri(req.uri().clone());
+                req
+            }
+            RequestOrResponse::Response(res) => {
+                let expected_len = response_body_len(&res);
+                let (parts, body) = res.into_parts();
+                return Ok(Response::from_parts(
+                    parts,
+                    lifecycle.observe_body(body, expected_len),
+                ));
+            }
         };
 
         if req.method() == Method::CONNECT {
-            Ok(self.process_connect(req))
+            Ok(self.process_connect(req, lifecycle))
         } else if hyper_tungstenite::is_upgrade_request(&req) {
-            Ok(self.upgrade_websocket(req))
+            Ok(self.upgrade_websocket(req, lifecycle))
         } else {
             let res = self
                 .client
@@ -225,26 +469,44 @@ where
                 .await;
 
             match res {
-                Ok(res) => Ok(self
-                    .http_handler
-                    .handle_response(&ctx, res.map(Body::from))
-                    .instrument(info_span!("handle_response"))
-                    .await),
-                Err(err) => Ok(self
-                    .http_handler
-                    .handle_error(&ctx, err)
-                    .instrument(info_span!("handle_error"))
-                    .await),
+                Ok(res) => {
+                    lifecycle.set_route(res.extensions().get::<UpstreamRouteMetadata>().cloned());
+                    let res = self
+                        .http_handler
+                        .handle_response(&ctx, res.map(Body::from))
+                        .instrument(info_span!("handle_response"))
+                        .await;
+                    let expected_len = response_body_len(&res);
+                    let (parts, body) = res.into_parts();
+                    Ok(Response::from_parts(
+                        parts,
+                        lifecycle.observe_body(body, expected_len),
+                    ))
+                }
+                Err(err) => {
+                    lifecycle.failed(error_chain_io_kind(&err));
+                    Ok(self
+                        .http_handler
+                        .handle_error(&ctx, err)
+                        .instrument(info_span!("handle_error"))
+                        .await)
+                }
             }
         }
     }
 
-    fn process_connect(mut self, mut req: Request<Body>) -> Response<Body> {
+    fn process_connect(
+        mut self,
+        mut req: Request<Body>,
+        lifecycle: OperationLifecycle,
+    ) -> Response<Body> {
         match req.uri().authority().cloned() {
             Some(authority) => {
-                let operation_id = self.next_operation_id();
-                let operation_uri = Self::upstream_uri(Scheme::HTTP, &authority).ok();
+                if let Ok(uri) = Self::upstream_uri(Scheme::HTTP, &authority) {
+                    lifecycle.set_uri(uri);
+                }
                 let span = info_span!("process_connect");
+                let task_spawner = self.task_spawner.clone();
                 let fut = async move {
                     match hyper::upgrade::on(&mut req).await {
                         Ok(upgraded) => {
@@ -253,6 +515,7 @@ where
                             let bytes_read = match upgraded.read(&mut buffer).await {
                                 Ok(bytes_read) => bytes_read,
                                 Err(e) => {
+                                    lifecycle.failed(Some(e.kind()));
                                     error!(
                                         error = &e as &dyn StdError,
                                         "Failed to read from upgraded connection"
@@ -266,7 +529,10 @@ where
 
                             if self
                                 .http_handler
-                                .should_intercept_connect(&self.context(), &req)
+                                .should_intercept_connect(
+                                    &self.context(lifecycle.operation_id()),
+                                    &req,
+                                )
                                 .await
                             {
                                 if buffer == *b"GET " {
@@ -278,18 +544,11 @@ where
                                             authority,
                                         )
                                         .await;
-                                    self.observe(UpstreamLifecycleEvent {
-                                        operation_id,
-                                        uri: operation_uri
-                                            .clone()
-                                            .unwrap_or_else(|| Uri::from_static("http://invalid/")),
-                                        phase: if relay_result.is_ok() {
-                                            UpstreamLifecyclePhase::RelayCompleted
-                                        } else {
-                                            UpstreamLifecyclePhase::RelayFailed
-                                        },
-                                        error_kind: None,
-                                    });
+                                    if relay_result.is_ok() {
+                                        lifecycle.completed();
+                                    } else {
+                                        lifecycle.failed(None);
+                                    }
                                     if let Err(e) = relay_result {
                                         error!(error = &e, "WebSocket connect error");
                                     }
@@ -306,6 +565,7 @@ where
                                     {
                                         Ok(start) => start,
                                         Err(e) => {
+                                            lifecycle.failed(error_chain_io_kind(&e));
                                             error!(
                                                 error = &e as &dyn StdError,
                                                 "Failed to read TLS client hello"
@@ -316,12 +576,15 @@ where
 
                                     if !self
                                         .http_handler
-                                        .should_intercept_tls(&self.context(), start.client_hello())
+                                        .should_intercept_tls(
+                                            &self.context(lifecycle.operation_id()),
+                                            start.client_hello(),
+                                        )
                                         .await
                                     {
                                         let mut server = match self
                                             .connect_upstream_with_operation(
-                                                operation_id,
+                                                &lifecycle,
                                                 Scheme::HTTPS,
                                                 &authority,
                                             )
@@ -342,21 +605,10 @@ where
                                             &mut server,
                                         )
                                         .await;
-                                        self.observe(UpstreamLifecycleEvent {
-                                            operation_id,
-                                            uri: operation_uri.clone().unwrap_or_else(|| {
-                                                Uri::from_static("http://invalid/")
-                                            }),
-                                            phase: if relay_result.is_ok() {
-                                                UpstreamLifecyclePhase::RelayCompleted
-                                            } else {
-                                                UpstreamLifecyclePhase::RelayFailed
-                                            },
-                                            error_kind: relay_result
-                                                .as_ref()
-                                                .err()
-                                                .map(io::Error::kind),
-                                        });
+                                        match &relay_result {
+                                            Ok(_) => lifecycle.completed(),
+                                            Err(error) => lifecycle.failed(Some(error.kind())),
+                                        }
                                         if let Err(e) = relay_result {
                                             error!(
                                                 error = &e as &dyn StdError,
@@ -389,6 +641,7 @@ where
                                     {
                                         Ok(stream) => TokioIo::new(stream),
                                         Err(e) => {
+                                            lifecycle.failed(error_chain_io_kind(&e));
                                             error!(
                                                 error = &e as &dyn StdError,
                                                 "Failed to establish TLS connection"
@@ -401,18 +654,11 @@ where
                                         .clone()
                                         .serve_stream(stream, Scheme::HTTPS, authority)
                                         .await;
-                                    self.observe(UpstreamLifecycleEvent {
-                                        operation_id,
-                                        uri: operation_uri
-                                            .clone()
-                                            .unwrap_or_else(|| Uri::from_static("http://invalid/")),
-                                        phase: if relay_result.is_ok() {
-                                            UpstreamLifecyclePhase::RelayCompleted
-                                        } else {
-                                            UpstreamLifecyclePhase::RelayFailed
-                                        },
-                                        error_kind: None,
-                                    });
+                                    if relay_result.is_ok() {
+                                        lifecycle.completed();
+                                    } else {
+                                        lifecycle.failed(None);
+                                    }
                                     if let Err(e) = relay_result {
                                         if !error_is_shutdown(e.as_ref())
                                             && !error_is_unexpected_eof(e.as_ref())
@@ -423,6 +669,7 @@ where
 
                                     return;
                                 } else {
+                                    lifecycle.failed(Some(io::ErrorKind::InvalidData));
                                     warn!(
                                         "Unknown protocol, read '{:02X?}' from upgraded connection",
                                         &buffer[..bytes_read]
@@ -432,7 +679,7 @@ where
 
                             let mut server = match self
                                 .connect_upstream_with_operation(
-                                    operation_id,
+                                    &lifecycle,
                                     Scheme::HTTP,
                                     &authority,
                                 )
@@ -450,17 +697,10 @@ where
 
                             let relay_result =
                                 tokio::io::copy_bidirectional(&mut upgraded, &mut server).await;
-                            self.observe(UpstreamLifecycleEvent {
-                                operation_id,
-                                uri: operation_uri
-                                    .unwrap_or_else(|| Uri::from_static("http://invalid/")),
-                                phase: if relay_result.is_ok() {
-                                    UpstreamLifecyclePhase::RelayCompleted
-                                } else {
-                                    UpstreamLifecyclePhase::RelayFailed
-                                },
-                                error_kind: relay_result.as_ref().err().map(io::Error::kind),
-                            });
+                            match &relay_result {
+                                Ok(_) => lifecycle.completed(),
+                                Err(error) => lifecycle.failed(Some(error.kind())),
+                            }
                             if let Err(e) = relay_result {
                                 error!(
                                     error = &e as &dyn StdError,
@@ -468,19 +708,29 @@ where
                                 );
                             }
                         }
-                        Err(e) => error!(error = &e as &dyn StdError, "Upgrade error"),
+                        Err(e) => {
+                            lifecycle.failed(error_chain_io_kind(&e));
+                            error!(error = &e as &dyn StdError, "Upgrade error")
+                        }
                     };
                 };
 
-                spawn_with_trace(fut, span);
+                task_spawner.spawn(fut, span);
                 Response::new(Body::empty())
             }
-            None => bad_request(),
+            None => {
+                lifecycle.failed(Some(io::ErrorKind::InvalidInput));
+                bad_request()
+            }
         }
     }
 
     #[instrument(skip_all)]
-    fn upgrade_websocket(self, req: Request<Body>) -> Response<Body> {
+    fn upgrade_websocket(
+        self,
+        req: Request<Body>,
+        lifecycle: OperationLifecycle,
+    ) -> Response<Body> {
         let mut req = {
             let (mut parts, _) = req.into_parts();
 
@@ -496,6 +746,7 @@ where
                 match Uri::from_parts(parts) {
                     Ok(uri) => uri,
                     Err(_) => {
+                        lifecycle.failed(Some(io::ErrorKind::InvalidInput));
                         return bad_request();
                     }
                 }
@@ -503,32 +754,33 @@ where
 
             Request::from_parts(parts, ())
         };
+        lifecycle.set_uri(req.uri().clone());
 
         match hyper_tungstenite::upgrade(&mut req, None) {
             Ok((res, websocket)) => {
-                let operation_id = self.next_operation_id();
-                let operation_uri = req.uri().clone();
                 let span = info_span!("websocket");
+                let task_spawner = self.task_spawner.clone();
                 let fut = async move {
                     match websocket.await {
                         Ok(ws) => {
                             let relay_result =
-                                self.clone().handle_websocket(ws, req, operation_id).await;
-                            self.observe(UpstreamLifecycleEvent {
-                                operation_id,
-                                uri: operation_uri,
-                                phase: if relay_result.is_ok() {
-                                    UpstreamLifecyclePhase::RelayCompleted
-                                } else {
-                                    UpstreamLifecyclePhase::RelayFailed
-                                },
-                                error_kind: None,
-                            });
+                                self.clone().handle_websocket(ws, req, &lifecycle).await;
+                            if relay_result.is_ok() {
+                                lifecycle.completed();
+                            } else {
+                                lifecycle.failed(
+                                    relay_result
+                                        .as_ref()
+                                        .err()
+                                        .and_then(|error| error_chain_io_kind(error)),
+                                );
+                            }
                             if let Err(e) = relay_result {
                                 error!(error = &e as &dyn StdError, "Failed to handle WebSocket");
                             }
                         }
                         Err(e) => {
+                            lifecycle.failed(error_chain_io_kind(&e));
                             error!(
                                 error = &e as &dyn StdError,
                                 "Failed to upgrade to WebSocket"
@@ -537,10 +789,13 @@ where
                     }
                 };
 
-                spawn_with_trace(fut, span);
+                task_spawner.spawn(fut, span);
                 res.map(Body::from)
             }
-            Err(_) => bad_request(),
+            Err(_) => {
+                lifecycle.failed(Some(io::ErrorKind::InvalidInput));
+                bad_request()
+            }
         }
     }
 
@@ -549,15 +804,26 @@ where
         self,
         client_socket: WebSocketStream<TokioIo<Upgraded>>,
         req: Request<()>,
-        operation_id: u64,
+        lifecycle: &OperationLifecycle,
     ) -> Result<(), tungstenite::Error> {
         let uri = req.uri().clone();
 
         let stream: BoxedUpstreamStream = if let Some(dialer) = &self.upstream_dialer {
-            dialer
-                .connect_with_operation(operation_id, uri.clone())
+            lifecycle.emit(UpstreamLifecyclePhase::DialStarted, None);
+            match dialer
+                .connect_with_operation(lifecycle.operation_id(), uri.clone())
                 .await
-                .map_err(tungstenite::Error::Io)?
+            {
+                Ok(connection) => {
+                    lifecycle.set_route(connection.route);
+                    lifecycle.emit(UpstreamLifecyclePhase::DialSucceeded, None);
+                    connection.stream
+                }
+                Err(error) => {
+                    lifecycle.finish(UpstreamLifecyclePhase::DialFailed, Some(error.kind()));
+                    return Err(tungstenite::Error::Io(error));
+                }
+            }
         } else {
             let authority = uri.authority().ok_or_else(|| {
                 tungstenite::Error::Io(io::Error::new(
@@ -587,7 +853,7 @@ where
             websocket_handler, ..
         } = self;
 
-        spawn_message_forwarder(
+        let server_to_client = spawn_message_forwarder(
             server_stream,
             client_sink,
             websocket_handler.clone(),
@@ -597,7 +863,7 @@ where
             },
         );
 
-        spawn_message_forwarder(
+        let client_to_server = spawn_message_forwarder(
             client_stream,
             server_sink,
             websocket_handler,
@@ -607,6 +873,11 @@ where
             },
         );
 
+        tokio::pin!(server_to_client, client_to_server);
+        tokio::select! {
+            _ = &mut server_to_client => {}
+            _ = &mut client_to_server => {}
+        }
         Ok(())
     }
 
@@ -649,10 +920,10 @@ fn spawn_message_forwarder(
     sink: impl Sink<Message, Error = tungstenite::Error> + Unpin + Send + 'static,
     handler: impl WebSocketHandler,
     ctx: WebSocketContext,
-) {
+) -> impl Future<Output = ()> + Send {
     let span = info_span!("message_forwarder", context = ?ctx);
     let fut = handler.handle_websocket(ctx, stream, sink);
-    spawn_with_trace(fut, span);
+    fut.instrument(span)
 }
 
 #[instrument(skip_all)]
@@ -674,7 +945,98 @@ fn normalize_request<T>(mut req: Request<T>) -> Request<T> {
 mod tests {
     use super::*;
     use hyper_util::client::legacy::connect::HttpConnector;
+    use std::sync::Mutex as StdMutex;
     use tokio_rustls::rustls::ServerConfig;
+
+    #[derive(Default)]
+    struct RecordingObserver(StdMutex<Vec<UpstreamLifecycleEvent>>);
+
+    impl UpstreamLifecycleObserver for RecordingObserver {
+        fn observe(&self, event: UpstreamLifecycleEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_task_owner_waits_for_registered_upgrade_work() {
+        let (owner, spawner) = ConnectionTaskOwner::new();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        spawner.spawn(
+            async move {
+                let _ = wait.await;
+            },
+            Span::none(),
+        );
+        let mut waiting = Box::pin(owner.wait());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut waiting)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .expect("owner must observe supervised task completion");
+    }
+
+    #[tokio::test]
+    async fn connection_task_owner_cancels_and_joins_pending_upgrade_work() {
+        let (owner, spawner) = ConnectionTaskOwner::new();
+        let observer = Arc::new(RecordingObserver::default());
+        let lifecycle = OperationLifecycle::new(
+            Some(observer.clone()),
+            11,
+            Uri::from_static("https://example.test/"),
+        );
+        spawner.spawn(
+            async move {
+                let _lifecycle = lifecycle;
+                std::future::pending::<()>().await;
+            },
+            Span::none(),
+        );
+        owner.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), owner.wait())
+            .await
+            .expect("cancelled task must leave the connection registry");
+        let events = observer.0.lock().unwrap();
+        assert_eq!(
+            events.last().unwrap().phase,
+            UpstreamLifecyclePhase::Cancelled
+        );
+        assert_eq!(
+            events.last().unwrap().error_kind,
+            Some(io::ErrorKind::Interrupted)
+        );
+    }
+
+    #[test]
+    fn operation_lifecycle_emits_one_terminal_with_route_metadata() {
+        let observer = Arc::new(RecordingObserver::default());
+        let lifecycle = OperationLifecycle::new(
+            Some(observer.clone()),
+            9,
+            Uri::from_static("http://example.test/"),
+        );
+        lifecycle.set_route(Some(UpstreamRouteMetadata {
+            route: "Fallback-B".into(),
+            attempts: 2,
+        }));
+        lifecycle.finish(UpstreamLifecyclePhase::RelayCompleted, None);
+        lifecycle.finish(
+            UpstreamLifecyclePhase::RelayFailed,
+            Some(io::ErrorKind::BrokenPipe),
+        );
+        drop(lifecycle);
+
+        let events = observer.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].phase, UpstreamLifecyclePhase::OperationStarted);
+        assert_eq!(events[1].phase, UpstreamLifecyclePhase::RelayCompleted);
+        assert_eq!(events[1].operation_id, 9);
+        assert_eq!(events[1].route.as_ref().unwrap().route, "Fallback-B");
+        assert_eq!(events[1].route.as_ref().unwrap().attempts, 2);
+    }
 
     struct CA;
 
@@ -685,6 +1047,7 @@ mod tests {
     }
 
     fn build_proxy() -> InternalProxy<HttpConnector, CA, crate::NoopHandler, crate::NoopHandler> {
+        let (_task_owner, task_spawner) = ConnectionTaskOwner::new();
         InternalProxy {
             ca: Arc::new(CA),
             client: Client::builder(TokioExecutor::new()).build(HttpConnector::new()),
@@ -695,6 +1058,7 @@ mod tests {
             upstream_dialer: None,
             upstream_lifecycle_observer: None,
             next_operation_id: Arc::new(AtomicU64::new(1)),
+            task_spawner,
             client_addr: "127.0.0.1:8080".parse().unwrap(),
         }
     }
@@ -760,7 +1124,8 @@ mod tests {
                 .body(Body::empty())
                 .unwrap();
 
-            let res = proxy.process_connect(req);
+            let lifecycle = OperationLifecycle::new(None, 1, req.uri().clone());
+            let res = proxy.process_connect(req, lifecycle);
 
             assert_eq!(res.status(), StatusCode::BAD_REQUEST)
         }
@@ -778,7 +1143,8 @@ mod tests {
                 .body(Body::empty())
                 .unwrap();
 
-            let res = proxy.upgrade_websocket(req);
+            let lifecycle = OperationLifecycle::new(None, 1, req.uri().clone());
+            let res = proxy.upgrade_websocket(req, lifecycle);
 
             assert_eq!(res.status(), StatusCode::BAD_REQUEST)
         }
@@ -792,7 +1158,8 @@ mod tests {
                 .body(Body::empty())
                 .unwrap();
 
-            let res = proxy.upgrade_websocket(req);
+            let lifecycle = OperationLifecycle::new(None, 1, req.uri().clone());
+            let res = proxy.upgrade_websocket(req, lifecycle);
 
             assert_eq!(res.status(), StatusCode::BAD_REQUEST)
         }

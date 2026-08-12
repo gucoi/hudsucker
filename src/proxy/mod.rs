@@ -13,7 +13,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as ServerBuilder,
 };
-use internal::InternalProxy;
+use internal::{ConnectionTaskOwner, InternalProxy};
 use std::{
     error::Error as StdError,
     sync::{Arc, atomic::AtomicU64},
@@ -155,6 +155,7 @@ where
                     let next_operation_id = Arc::new(AtomicU64::new(1));
 
                     shutdown.spawn_task_fn(move |guard| async move {
+                        let (task_owner, task_spawner) = ConnectionTaskOwner::new();
                         let conn = server.serve_connection_with_upgrades(
                             TokioIo::new(tcp),
                             service_fn(|req| {
@@ -168,6 +169,7 @@ where
                                     upstream_dialer: upstream_dialer.clone(),
                                     upstream_lifecycle_observer: upstream_lifecycle_observer.clone(),
                                     next_operation_id: next_operation_id.clone(),
+                                    task_spawner: task_spawner.clone(),
                                     client_addr,
                                 }
                                 .proxy(req)
@@ -176,13 +178,19 @@ where
 
                         let mut conn = std::pin::pin!(conn);
 
-                        if let Err(err) = tokio::select! {
+                        let result = tokio::select! {
                             conn = conn.as_mut() => conn,
                             _ = guard.cancelled() => {
+                                task_owner.cancel();
                                 conn.as_mut().graceful_shutdown();
                                 conn.await
                             }
-                        } {
+                        };
+                        if result.is_err() {
+                            task_owner.cancel();
+                        }
+                        task_owner.wait().await;
+                        if let Err(err) = result {
                             error!(error = &err, "Error serving connection");
                         }
                     });
@@ -231,6 +239,7 @@ where
             builder
         });
 
+        let (task_owner, task_spawner) = ConnectionTaskOwner::new();
         let internal = InternalProxy {
             ca: self.ca,
             client,
@@ -241,15 +250,21 @@ where
             upstream_dialer: self.upstream_dialer,
             upstream_lifecycle_observer: self.upstream_lifecycle_observer,
             next_operation_id: Arc::new(AtomicU64::new(1)),
+            task_spawner,
             client_addr,
         };
 
-        server
+        let result = server
             .serve_connection_with_upgrades(
                 TokioIo::new(stream),
                 service_fn(|req| internal.clone().proxy(req)),
             )
-            .await?;
+            .await;
+        if result.is_err() {
+            task_owner.cancel();
+        }
+        task_owner.wait().await;
+        result?;
 
         Ok(())
     }
