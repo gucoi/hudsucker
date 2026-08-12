@@ -1,9 +1,6 @@
 use crate::{
-    HttpContext,
-    HttpHandler,
-    RequestOrResponse,
-    WebSocketContext,
-    WebSocketHandler,
+    BoxedUpstreamStream, HttpContext, HttpHandler, RequestOrResponse, UpstreamDialer,
+    WebSocketContext, WebSocketHandler,
     body::Body,
     certificate_authority::CertificateAuthority,
     rewind::{ArrayPrefix, Rewind},
@@ -12,14 +9,7 @@ use crate::{
 use futures::{Sink, Stream, StreamExt};
 use http::uri::{Authority, Scheme};
 use hyper::{
-    Method,
-    Request,
-    Response,
-    StatusCode,
-    Uri,
-    body::Incoming,
-    header::Entry,
-    service::service_fn,
+    Method, Request, Response, StatusCode, Uri, body::Incoming, header::Entry, service::service_fn,
     upgrade::Upgraded,
 };
 use hyper_util::{
@@ -31,8 +21,7 @@ use std::{convert::Infallible, error::Error as StdError, io, net::SocketAddr, sy
 use tokio::{io::AsyncReadExt, net::TcpStream, task::JoinHandle};
 use tokio_rustls::{LazyConfigAcceptor, StartHandshake};
 use tokio_tungstenite::{
-    Connector,
-    WebSocketStream,
+    Connector, WebSocketStream,
     tungstenite::{self, Message},
 };
 use tracing::{Instrument, Span, error, info_span, instrument, warn};
@@ -80,6 +69,7 @@ pub(crate) struct InternalProxy<C, CA, H, W> {
     pub http_handler: H,
     pub websocket_handler: W,
     pub websocket_connector: Option<Connector>,
+    pub upstream_dialer: Option<Arc<dyn UpstreamDialer>>,
     pub client_addr: SocketAddr,
 }
 
@@ -97,6 +87,7 @@ where
             http_handler: self.http_handler.clone(),
             websocket_handler: self.websocket_handler.clone(),
             websocket_connector: self.websocket_connector.clone(),
+            upstream_dialer: self.upstream_dialer.clone(),
             client_addr: self.client_addr,
         }
     }
@@ -113,6 +104,24 @@ where
         HttpContext {
             client_addr: self.client_addr,
         }
+    }
+
+    fn upstream_uri(scheme: Scheme, authority: &Authority) -> io::Result<Uri> {
+        format!("{}://{}/", scheme.as_str(), authority)
+            .parse()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    }
+
+    async fn connect_upstream(
+        &self,
+        scheme: Scheme,
+        authority: &Authority,
+    ) -> io::Result<BoxedUpstreamStream> {
+        if let Some(dialer) = &self.upstream_dialer {
+            return dialer.connect(Self::upstream_uri(scheme, authority)?).await;
+        }
+
+        Ok(Box::new(TcpStream::connect(authority.as_ref()).await?))
     }
 
     #[instrument(
@@ -231,17 +240,19 @@ where
                                         .should_intercept_tls(&self.context(), start.client_hello())
                                         .await
                                     {
-                                        let mut server =
-                                            match TcpStream::connect(authority.as_ref()).await {
-                                                Ok(server) => server,
-                                                Err(e) => {
-                                                    error!(
-                                                        error = &e as &dyn StdError,
-                                                        "Failed to connect to {}", authority
-                                                    );
-                                                    return;
-                                                }
-                                            };
+                                        let mut server = match self
+                                            .connect_upstream(Scheme::HTTPS, &authority)
+                                            .await
+                                        {
+                                            Ok(server) => server,
+                                            Err(e) => {
+                                                error!(
+                                                    error = &e as &dyn StdError,
+                                                    "Failed to connect to {}", authority
+                                                );
+                                                return;
+                                            }
+                                        };
 
                                         if let Err(e) = tokio::io::copy_bidirectional(
                                             &mut start.io.rewind(),
@@ -307,16 +318,17 @@ where
                                 }
                             }
 
-                            let mut server = match TcpStream::connect(authority.as_ref()).await {
-                                Ok(server) => server,
-                                Err(e) => {
-                                    error!(
-                                        error = &e as &dyn StdError,
-                                        "Failed to connect to {}", authority
-                                    );
-                                    return;
-                                }
-                            };
+                            let mut server =
+                                match self.connect_upstream(Scheme::HTTP, &authority).await {
+                                    Ok(server) => server,
+                                    Err(e) => {
+                                        error!(
+                                            error = &e as &dyn StdError,
+                                            "Failed to connect to {}", authority
+                                        );
+                                        return;
+                                    }
+                                };
 
                             if let Err(e) =
                                 tokio::io::copy_bidirectional(&mut upgraded, &mut server).await
@@ -397,17 +409,32 @@ where
     ) -> Result<(), tungstenite::Error> {
         let uri = req.uri().clone();
 
+        let stream: BoxedUpstreamStream = if let Some(dialer) = &self.upstream_dialer {
+            dialer
+                .connect(uri.clone())
+                .await
+                .map_err(tungstenite::Error::Io)?
+        } else {
+            let authority = uri.authority().ok_or_else(|| {
+                tungstenite::Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "WebSocket URI has no authority",
+                ))
+            })?;
+            Box::new(TcpStream::connect(authority.as_ref()).await?)
+        };
+
         #[cfg(any(feature = "rustls-client", feature = "native-tls-client"))]
-        let (server_socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+        let (server_socket, _) = tokio_tungstenite::client_async_tls_with_config(
             req,
+            stream,
             None,
-            false,
             self.websocket_connector,
         )
         .await?;
 
         #[cfg(not(any(feature = "rustls-client", feature = "native-tls-client")))]
-        let (server_socket, _) = tokio_tungstenite::connect_async(req).await?;
+        let (server_socket, _) = tokio_tungstenite::client_async(req, stream).await?;
 
         let (server_sink, server_stream) = server_socket.split();
         let (client_sink, client_stream) = client_socket.split();
@@ -521,6 +548,7 @@ mod tests {
             http_handler: crate::NoopHandler::new(),
             websocket_handler: crate::NoopHandler::new(),
             websocket_connector: None,
+            upstream_dialer: None,
             client_addr: "127.0.0.1:8080".parse().unwrap(),
         }
     }

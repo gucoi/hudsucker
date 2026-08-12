@@ -36,7 +36,7 @@ pub mod certificate_authority;
 
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use hyper::{Request, Response, StatusCode, Uri};
-use std::{error::Error as StdError, net::SocketAddr};
+use std::{error::Error as StdError, future::Future, io, net::SocketAddr, pin::Pin};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tracing::error;
 
@@ -49,6 +49,22 @@ pub use openssl;
 pub use rcgen;
 pub use tokio_rustls::rustls;
 pub use tokio_tungstenite;
+
+/// A boxed upstream stream supplied by the embedding application.
+pub trait UpstreamStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+
+impl<T> UpstreamStream for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+
+pub type BoxedUpstreamStream = Box<dyn UpstreamStream>;
+pub type UpstreamDialFuture =
+    Pin<Box<dyn Future<Output = io::Result<BoxedUpstreamStream>> + Send + 'static>>;
+
+/// Product-owned route-aware dialer used by pass-through CONNECT and WebSocket
+/// connections. The URI is the logical upstream target; the implementation
+/// decides how to resolve the RoutePlan and which outbound protocol to use.
+pub trait UpstreamDialer: Send + Sync + 'static {
+    fn connect(&self, uri: Uri) -> UpstreamDialFuture;
+}
 
 pub use body::Body;
 #[cfg(feature = "decoder")]

@@ -1,8 +1,5 @@
 use crate::{
-    HttpHandler,
-    NoopHandler,
-    Proxy,
-    WebSocketHandler,
+    HttpHandler, NoopHandler, Proxy, UpstreamDialer, WebSocketHandler,
     certificate_authority::CertificateAuthority,
 };
 use hyper_util::{
@@ -146,6 +143,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
                     http_handler: NoopHandler::new(),
                     websocket_handler: NoopHandler::new(),
                     websocket_connector: None,
+                    upstream_dialer: None,
                     server: None,
                     graceful_shutdown: pending(),
                 });
@@ -170,6 +168,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
             http_handler: NoopHandler::new(),
             websocket_handler: NoopHandler::new(),
             websocket_connector: Some(Connector::Rustls(Arc::new(rustls_config))),
+            upstream_dialer: None,
             server: None,
             graceful_shutdown: pending(),
         })
@@ -194,6 +193,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
                     http_handler: NoopHandler::new(),
                     websocket_handler: NoopHandler::new(),
                     websocket_connector: None,
+                    upstream_dialer: None,
                     server: None,
                     graceful_shutdown: pending(),
                 });
@@ -211,6 +211,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
             http_handler: NoopHandler::new(),
             websocket_handler: NoopHandler::new(),
             websocket_connector: Some(Connector::NativeTls(tls_connector)),
+            upstream_dialer: None,
             server: None,
             graceful_shutdown: pending(),
         })
@@ -232,6 +233,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
             http_handler: NoopHandler::new(),
             websocket_handler: NoopHandler::new(),
             websocket_connector: None,
+            upstream_dialer: None,
             server: None,
             graceful_shutdown: pending(),
         })
@@ -247,6 +249,7 @@ pub struct WantsHandlers<CA, C, H, W, F> {
     http_handler: H,
     websocket_handler: W,
     websocket_connector: Option<Connector>,
+    upstream_dialer: Option<Arc<dyn UpstreamDialer>>,
     server: Option<ServerBuilder<TokioExecutor>>,
     graceful_shutdown: F,
 }
@@ -265,6 +268,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
             http_handler,
             websocket_handler: self.0.websocket_handler,
             websocket_connector: self.0.websocket_connector,
+            upstream_dialer: self.0.upstream_dialer,
             server: self.0.server,
             graceful_shutdown: self.0.graceful_shutdown,
         })
@@ -283,6 +287,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
             http_handler: self.0.http_handler,
             websocket_handler,
             websocket_connector: self.0.websocket_connector,
+            upstream_dialer: self.0.upstream_dialer,
             server: self.0.server,
             graceful_shutdown: self.0.graceful_shutdown,
         })
@@ -292,6 +297,16 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
     pub fn with_websocket_connector(self, connector: Connector) -> Self {
         ProxyBuilder(WantsHandlers {
             websocket_connector: Some(connector),
+            ..self.0
+        })
+    }
+
+    /// Set the route-aware dialer for pass-through CONNECT and WebSocket
+    /// connections. Ordinary HTTP requests continue to use the HTTP connector
+    /// configured with [`Self::with_http_connector`].
+    pub fn with_upstream_dialer<D: UpstreamDialer>(self, dialer: D) -> Self {
+        ProxyBuilder(WantsHandlers {
+            upstream_dialer: Some(Arc::new(dialer)),
             ..self.0
         })
     }
@@ -325,6 +340,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
             http_handler: self.0.http_handler,
             websocket_handler: self.0.websocket_handler,
             websocket_connector: self.0.websocket_connector,
+            upstream_dialer: self.0.upstream_dialer,
             server: self.0.server,
             graceful_shutdown,
         })
@@ -343,6 +359,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
             http_handler: self.0.http_handler,
             websocket_handler: self.0.websocket_handler,
             websocket_connector: self.0.websocket_connector,
+            upstream_dialer: self.0.upstream_dialer,
             server: self.0.server,
             graceful_shutdown: self.0.graceful_shutdown,
         })

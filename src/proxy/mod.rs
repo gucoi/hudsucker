@@ -3,10 +3,7 @@ mod internal;
 pub mod builder;
 
 use crate::{
-    Error,
-    HttpHandler,
-    WebSocketHandler,
-    builder::ProxyBuilder,
+    Error, HttpHandler, UpstreamDialer, WebSocketHandler, builder::ProxyBuilder,
     certificate_authority::CertificateAuthority,
 };
 use builder::{AddrOrListener, WantsAddr};
@@ -78,6 +75,7 @@ pub struct Proxy<C, CA, H, W, F> {
     http_handler: H,
     websocket_handler: W,
     websocket_connector: Option<Connector>,
+    upstream_dialer: Option<Arc<dyn UpstreamDialer>>,
     server: Option<ServerBuilder<TokioExecutor>>,
     graceful_shutdown: F,
 }
@@ -148,6 +146,7 @@ where
                     let http_handler = self.http_handler.clone();
                     let websocket_handler = self.websocket_handler.clone();
                     let websocket_connector = self.websocket_connector.clone();
+                    let upstream_dialer = self.upstream_dialer.clone();
 
                     shutdown.spawn_task_fn(move |guard| async move {
                         let conn = server.serve_connection_with_upgrades(
@@ -160,6 +159,7 @@ where
                                     http_handler: http_handler.clone(),
                                     websocket_handler: websocket_handler.clone(),
                                     websocket_connector: websocket_connector.clone(),
+                                    upstream_dialer: upstream_dialer.clone(),
                                     client_addr,
                                 }
                                 .proxy(req)
@@ -186,6 +186,60 @@ where
         }
 
         shutdown.shutdown().await;
+
+        Ok(())
+    }
+
+    /// Serve one already-accepted client connection.
+    ///
+    /// This is the embedding seam for applications that own the listener and
+    /// accept loop. It preserves the same handlers, CA, HTTP connector and
+    /// route-aware upstream dialer as [`Self::start`].
+    pub async fn serve_connection<I>(
+        self,
+        stream: I,
+        client_addr: std::net::SocketAddr,
+    ) -> Result<(), Box<dyn StdError + Send + Sync>>
+    where
+        I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let client = self
+            .client
+            .unwrap_or_else(|| {
+                let mut builder = Client::builder(TokioExecutor::new());
+                builder
+                    .http1_title_case_headers(true)
+                    .http1_preserve_header_case(true);
+                builder
+            })
+            .build(self.http_connector);
+
+        let server = self.server.unwrap_or_else(|| {
+            let mut builder = ServerBuilder::new(TokioExecutor::new());
+            builder
+                .http1()
+                .title_case_headers(true)
+                .preserve_header_case(true);
+            builder
+        });
+
+        let internal = InternalProxy {
+            ca: self.ca,
+            client,
+            server: server.clone(),
+            http_handler: self.http_handler,
+            websocket_handler: self.websocket_handler,
+            websocket_connector: self.websocket_connector,
+            upstream_dialer: self.upstream_dialer,
+            client_addr,
+        };
+
+        server
+            .serve_connection_with_upgrades(
+                TokioIo::new(stream),
+                service_fn(|req| internal.clone().proxy(req)),
+            )
+            .await?;
 
         Ok(())
     }
