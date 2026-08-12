@@ -1,6 +1,7 @@
 use crate::{
     BoxedUpstreamStream, HttpContext, HttpHandler, RequestOrResponse, UpstreamDialer,
-    WebSocketContext, WebSocketHandler,
+    UpstreamLifecycleEvent, UpstreamLifecycleObserver, UpstreamLifecyclePhase, WebSocketContext,
+    WebSocketHandler,
     body::Body,
     certificate_authority::CertificateAuthority,
     rewind::{ArrayPrefix, Rewind},
@@ -17,7 +18,16 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as ServerBuilder,
 };
-use std::{convert::Infallible, error::Error as StdError, io, net::SocketAddr, sync::Arc};
+use std::{
+    convert::Infallible,
+    error::Error as StdError,
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use tokio::{io::AsyncReadExt, net::TcpStream, task::JoinHandle};
 use tokio_rustls::{LazyConfigAcceptor, StartHandshake};
 use tokio_tungstenite::{
@@ -70,6 +80,8 @@ pub(crate) struct InternalProxy<C, CA, H, W> {
     pub websocket_handler: W,
     pub websocket_connector: Option<Connector>,
     pub upstream_dialer: Option<Arc<dyn UpstreamDialer>>,
+    pub upstream_lifecycle_observer: Option<Arc<dyn UpstreamLifecycleObserver>>,
+    pub next_operation_id: Arc<AtomicU64>,
     pub client_addr: SocketAddr,
 }
 
@@ -88,6 +100,8 @@ where
             websocket_handler: self.websocket_handler.clone(),
             websocket_connector: self.websocket_connector.clone(),
             upstream_dialer: self.upstream_dialer.clone(),
+            upstream_lifecycle_observer: self.upstream_lifecycle_observer.clone(),
+            next_operation_id: self.next_operation_id.clone(),
             client_addr: self.client_addr,
         }
     }
@@ -112,16 +126,66 @@ where
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
     }
 
-    async fn connect_upstream(
+    fn next_operation_id(&self) -> u64 {
+        self.next_operation_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn observe(&self, event: UpstreamLifecycleEvent) {
+        if let Some(observer) = &self.upstream_lifecycle_observer {
+            observer.observe(event);
+        }
+    }
+
+    async fn connect_upstream_with_operation(
         &self,
+        operation_id: u64,
         scheme: Scheme,
         authority: &Authority,
     ) -> io::Result<BoxedUpstreamStream> {
+        let uri = Self::upstream_uri(scheme, authority)?;
+        if operation_id != 0 {
+            self.observe(UpstreamLifecycleEvent {
+                operation_id,
+                uri: uri.clone(),
+                phase: UpstreamLifecyclePhase::DialStarted,
+                error_kind: None,
+            });
+        }
         if let Some(dialer) = &self.upstream_dialer {
-            return dialer.connect(Self::upstream_uri(scheme, authority)?).await;
+            let result = dialer
+                .connect_with_operation(operation_id, uri.clone())
+                .await;
+            if operation_id != 0 {
+                self.observe(UpstreamLifecycleEvent {
+                    operation_id,
+                    uri,
+                    phase: if result.is_ok() {
+                        UpstreamLifecyclePhase::DialSucceeded
+                    } else {
+                        UpstreamLifecyclePhase::DialFailed
+                    },
+                    error_kind: result.as_ref().err().map(io::Error::kind),
+                });
+            }
+            return result;
         }
 
-        Ok(Box::new(TcpStream::connect(authority.as_ref()).await?))
+        let result = TcpStream::connect(authority.as_ref())
+            .await
+            .map(|stream| Box::new(stream) as BoxedUpstreamStream);
+        if operation_id != 0 {
+            self.observe(UpstreamLifecycleEvent {
+                operation_id,
+                uri,
+                phase: if result.is_ok() {
+                    UpstreamLifecyclePhase::DialSucceeded
+                } else {
+                    UpstreamLifecyclePhase::DialFailed
+                },
+                error_kind: result.as_ref().err().map(io::Error::kind),
+            });
+        }
+        result
     }
 
     #[instrument(
@@ -178,6 +242,8 @@ where
     fn process_connect(mut self, mut req: Request<Body>) -> Response<Body> {
         match req.uri().authority().cloned() {
             Some(authority) => {
+                let operation_id = self.next_operation_id();
+                let operation_uri = Self::upstream_uri(Scheme::HTTP, &authority).ok();
                 let span = info_span!("process_connect");
                 let fut = async move {
                     match hyper::upgrade::on(&mut req).await {
@@ -204,14 +270,27 @@ where
                                 .await
                             {
                                 if buffer == *b"GET " {
-                                    if let Err(e) = self
+                                    let relay_result = self
+                                        .clone()
                                         .serve_stream(
                                             TokioIo::new(upgraded),
                                             Scheme::HTTP,
                                             authority,
                                         )
-                                        .await
-                                    {
+                                        .await;
+                                    self.observe(UpstreamLifecycleEvent {
+                                        operation_id,
+                                        uri: operation_uri
+                                            .clone()
+                                            .unwrap_or_else(|| Uri::from_static("http://invalid/")),
+                                        phase: if relay_result.is_ok() {
+                                            UpstreamLifecyclePhase::RelayCompleted
+                                        } else {
+                                            UpstreamLifecyclePhase::RelayFailed
+                                        },
+                                        error_kind: None,
+                                    });
+                                    if let Err(e) = relay_result {
                                         error!(error = &e, "WebSocket connect error");
                                     }
 
@@ -241,7 +320,11 @@ where
                                         .await
                                     {
                                         let mut server = match self
-                                            .connect_upstream(Scheme::HTTPS, &authority)
+                                            .connect_upstream_with_operation(
+                                                operation_id,
+                                                Scheme::HTTPS,
+                                                &authority,
+                                            )
                                             .await
                                         {
                                             Ok(server) => server,
@@ -254,12 +337,27 @@ where
                                             }
                                         };
 
-                                        if let Err(e) = tokio::io::copy_bidirectional(
+                                        let relay_result = tokio::io::copy_bidirectional(
                                             &mut start.io.rewind(),
                                             &mut server,
                                         )
-                                        .await
-                                        {
+                                        .await;
+                                        self.observe(UpstreamLifecycleEvent {
+                                            operation_id,
+                                            uri: operation_uri.clone().unwrap_or_else(|| {
+                                                Uri::from_static("http://invalid/")
+                                            }),
+                                            phase: if relay_result.is_ok() {
+                                                UpstreamLifecyclePhase::RelayCompleted
+                                            } else {
+                                                UpstreamLifecyclePhase::RelayFailed
+                                            },
+                                            error_kind: relay_result
+                                                .as_ref()
+                                                .err()
+                                                .map(io::Error::kind),
+                                        });
+                                        if let Err(e) = relay_result {
                                             error!(
                                                 error = &e as &dyn StdError,
                                                 "Failed to tunnel to {}", authority
@@ -299,9 +397,23 @@ where
                                         }
                                     };
 
-                                    if let Err(e) =
-                                        self.serve_stream(stream, Scheme::HTTPS, authority).await
-                                    {
+                                    let relay_result = self
+                                        .clone()
+                                        .serve_stream(stream, Scheme::HTTPS, authority)
+                                        .await;
+                                    self.observe(UpstreamLifecycleEvent {
+                                        operation_id,
+                                        uri: operation_uri
+                                            .clone()
+                                            .unwrap_or_else(|| Uri::from_static("http://invalid/")),
+                                        phase: if relay_result.is_ok() {
+                                            UpstreamLifecyclePhase::RelayCompleted
+                                        } else {
+                                            UpstreamLifecyclePhase::RelayFailed
+                                        },
+                                        error_kind: None,
+                                    });
+                                    if let Err(e) = relay_result {
                                         if !error_is_shutdown(e.as_ref())
                                             && !error_is_unexpected_eof(e.as_ref())
                                         {
@@ -318,21 +430,38 @@ where
                                 }
                             }
 
-                            let mut server =
-                                match self.connect_upstream(Scheme::HTTP, &authority).await {
-                                    Ok(server) => server,
-                                    Err(e) => {
-                                        error!(
-                                            error = &e as &dyn StdError,
-                                            "Failed to connect to {}", authority
-                                        );
-                                        return;
-                                    }
-                                };
-
-                            if let Err(e) =
-                                tokio::io::copy_bidirectional(&mut upgraded, &mut server).await
+                            let mut server = match self
+                                .connect_upstream_with_operation(
+                                    operation_id,
+                                    Scheme::HTTP,
+                                    &authority,
+                                )
+                                .await
                             {
+                                Ok(server) => server,
+                                Err(e) => {
+                                    error!(
+                                        error = &e as &dyn StdError,
+                                        "Failed to connect to {}", authority
+                                    );
+                                    return;
+                                }
+                            };
+
+                            let relay_result =
+                                tokio::io::copy_bidirectional(&mut upgraded, &mut server).await;
+                            self.observe(UpstreamLifecycleEvent {
+                                operation_id,
+                                uri: operation_uri
+                                    .unwrap_or_else(|| Uri::from_static("http://invalid/")),
+                                phase: if relay_result.is_ok() {
+                                    UpstreamLifecyclePhase::RelayCompleted
+                                } else {
+                                    UpstreamLifecyclePhase::RelayFailed
+                                },
+                                error_kind: relay_result.as_ref().err().map(io::Error::kind),
+                            });
+                            if let Err(e) = relay_result {
                                 error!(
                                     error = &e as &dyn StdError,
                                     "Failed to tunnel to {}", authority
@@ -377,11 +506,25 @@ where
 
         match hyper_tungstenite::upgrade(&mut req, None) {
             Ok((res, websocket)) => {
+                let operation_id = self.next_operation_id();
+                let operation_uri = req.uri().clone();
                 let span = info_span!("websocket");
                 let fut = async move {
                     match websocket.await {
                         Ok(ws) => {
-                            if let Err(e) = self.handle_websocket(ws, req).await {
+                            let relay_result =
+                                self.clone().handle_websocket(ws, req, operation_id).await;
+                            self.observe(UpstreamLifecycleEvent {
+                                operation_id,
+                                uri: operation_uri,
+                                phase: if relay_result.is_ok() {
+                                    UpstreamLifecyclePhase::RelayCompleted
+                                } else {
+                                    UpstreamLifecyclePhase::RelayFailed
+                                },
+                                error_kind: None,
+                            });
+                            if let Err(e) = relay_result {
                                 error!(error = &e as &dyn StdError, "Failed to handle WebSocket");
                             }
                         }
@@ -406,12 +549,13 @@ where
         self,
         client_socket: WebSocketStream<TokioIo<Upgraded>>,
         req: Request<()>,
+        operation_id: u64,
     ) -> Result<(), tungstenite::Error> {
         let uri = req.uri().clone();
 
         let stream: BoxedUpstreamStream = if let Some(dialer) = &self.upstream_dialer {
             dialer
-                .connect(uri.clone())
+                .connect_with_operation(operation_id, uri.clone())
                 .await
                 .map_err(tungstenite::Error::Io)?
         } else {
@@ -549,6 +693,8 @@ mod tests {
             websocket_handler: crate::NoopHandler::new(),
             websocket_connector: None,
             upstream_dialer: None,
+            upstream_lifecycle_observer: None,
+            next_operation_id: Arc::new(AtomicU64::new(1)),
             client_addr: "127.0.0.1:8080".parse().unwrap(),
         }
     }

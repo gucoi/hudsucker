@@ -3,8 +3,8 @@ mod internal;
 pub mod builder;
 
 use crate::{
-    Error, HttpHandler, UpstreamDialer, WebSocketHandler, builder::ProxyBuilder,
-    certificate_authority::CertificateAuthority,
+    Error, HttpHandler, UpstreamDialer, UpstreamLifecycleObserver, WebSocketHandler,
+    builder::ProxyBuilder, certificate_authority::CertificateAuthority,
 };
 use builder::{AddrOrListener, WantsAddr};
 use hyper::service::service_fn;
@@ -14,7 +14,10 @@ use hyper_util::{
     server::conn::auto::Builder as ServerBuilder,
 };
 use internal::InternalProxy;
-use std::{error::Error as StdError, sync::Arc};
+use std::{
+    error::Error as StdError,
+    sync::{Arc, atomic::AtomicU64},
+};
 use tokio::net::TcpListener;
 use tokio_graceful::Shutdown;
 use tokio_tungstenite::Connector;
@@ -76,6 +79,7 @@ pub struct Proxy<C, CA, H, W, F> {
     websocket_handler: W,
     websocket_connector: Option<Connector>,
     upstream_dialer: Option<Arc<dyn UpstreamDialer>>,
+    upstream_lifecycle_observer: Option<Arc<dyn UpstreamLifecycleObserver>>,
     server: Option<ServerBuilder<TokioExecutor>>,
     graceful_shutdown: F,
 }
@@ -147,6 +151,8 @@ where
                     let websocket_handler = self.websocket_handler.clone();
                     let websocket_connector = self.websocket_connector.clone();
                     let upstream_dialer = self.upstream_dialer.clone();
+                    let upstream_lifecycle_observer = self.upstream_lifecycle_observer.clone();
+                    let next_operation_id = Arc::new(AtomicU64::new(1));
 
                     shutdown.spawn_task_fn(move |guard| async move {
                         let conn = server.serve_connection_with_upgrades(
@@ -160,6 +166,8 @@ where
                                     websocket_handler: websocket_handler.clone(),
                                     websocket_connector: websocket_connector.clone(),
                                     upstream_dialer: upstream_dialer.clone(),
+                                    upstream_lifecycle_observer: upstream_lifecycle_observer.clone(),
+                                    next_operation_id: next_operation_id.clone(),
                                     client_addr,
                                 }
                                 .proxy(req)
@@ -231,6 +239,8 @@ where
             websocket_handler: self.websocket_handler,
             websocket_connector: self.websocket_connector,
             upstream_dialer: self.upstream_dialer,
+            upstream_lifecycle_observer: self.upstream_lifecycle_observer,
+            next_operation_id: Arc::new(AtomicU64::new(1)),
             client_addr,
         };
 

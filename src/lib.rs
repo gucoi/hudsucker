@@ -59,11 +59,39 @@ pub type BoxedUpstreamStream = Box<dyn UpstreamStream>;
 pub type UpstreamDialFuture =
     Pin<Box<dyn Future<Output = io::Result<BoxedUpstreamStream>> + Send + 'static>>;
 
+/// Lifecycle phases emitted for route-aware CONNECT and WebSocket operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpstreamLifecyclePhase {
+    DialStarted,
+    DialSucceeded,
+    DialFailed,
+    RelayCompleted,
+    RelayFailed,
+}
+
+/// A bounded, non-sensitive observation of one upstream operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpstreamLifecycleEvent {
+    pub operation_id: u64,
+    pub uri: Uri,
+    pub phase: UpstreamLifecyclePhase,
+    pub error_kind: Option<io::ErrorKind>,
+}
+
+/// Product-owned observer for route and relay lifecycle evidence.
+pub trait UpstreamLifecycleObserver: Send + Sync + 'static {
+    fn observe(&self, event: UpstreamLifecycleEvent);
+}
+
 /// Product-owned route-aware dialer used by pass-through CONNECT and WebSocket
 /// connections. The URI is the logical upstream target; the implementation
 /// decides how to resolve the RoutePlan and which outbound protocol to use.
 pub trait UpstreamDialer: Send + Sync + 'static {
     fn connect(&self, uri: Uri) -> UpstreamDialFuture;
+
+    fn connect_with_operation(&self, _operation_id: u64, uri: Uri) -> UpstreamDialFuture {
+        self.connect(uri)
+    }
 }
 
 pub use body::Body;
