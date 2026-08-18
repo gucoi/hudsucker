@@ -107,6 +107,19 @@ impl Body {
         }
     }
 
+    pub fn from_frame_stream<S>(stream: S) -> Self
+    where
+        S: TryStream<Ok = Frame<Bytes>> + Send + Sync + 'static,
+        S::Error: Into<Error>,
+    {
+        Self {
+            inner: Internal::BoxBody(BoxBody::new(StreamBody::new(
+                stream.map_ok(|frame| frame).map_err(Into::into),
+            ))),
+            observer: None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_terminal_observer(
         self,
@@ -348,6 +361,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::HeaderMap;
     use http_body_util::BodyExt;
     use std::sync::Mutex;
 
@@ -363,5 +377,20 @@ mod tests {
             terminals.lock().unwrap().as_slice(),
             &[BodyTerminal::Completed]
         );
+    }
+
+    #[tokio::test]
+    async fn from_frame_stream_preserves_data_and_trailers_when_collected() {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-test-trailer", "preserved".parse().unwrap());
+        let stream = futures::stream::iter([
+            Ok::<_, Error>(Frame::data(Bytes::from_static(b"ok"))),
+            Ok(Frame::trailers(trailers.clone())),
+        ]);
+
+        let collected = Body::from_frame_stream(stream).collect().await.unwrap();
+
+        assert_eq!(collected.trailers(), Some(&trailers));
+        assert_eq!(collected.to_bytes(), Bytes::from_static(b"ok"));
     }
 }
