@@ -293,6 +293,31 @@ fn response_body_len(response: &Response<Body>) -> Option<u64> {
         .ok()
 }
 
+fn local_response_error_kind(status: StatusCode) -> Option<io::ErrorKind> {
+    if status == StatusCode::NOT_IMPLEMENTED {
+        Some(io::ErrorKind::Unsupported)
+    } else if status.is_client_error() {
+        Some(io::ErrorKind::InvalidInput)
+    } else if status.is_server_error() {
+        Some(io::ErrorKind::Other)
+    } else {
+        None
+    }
+}
+
+fn observe_local_response(
+    lifecycle: &OperationLifecycle,
+    response: Response<Body>,
+) -> Response<Body> {
+    if let Some(error_kind) = local_response_error_kind(response.status()) {
+        lifecycle.failed(Some(error_kind));
+    }
+
+    let expected_len = response_body_len(&response);
+    let (parts, body) = response.into_parts();
+    Response::from_parts(parts, lifecycle.observe_body(body, expected_len))
+}
+
 impl Drop for OperationState {
     fn drop(&mut self) {
         if !self.terminal.swap(true, Ordering::AcqRel) {
@@ -448,12 +473,7 @@ where
                 req
             }
             RequestOrResponse::Response(res) => {
-                let expected_len = response_body_len(&res);
-                let (parts, body) = res.into_parts();
-                return Ok(Response::from_parts(
-                    parts,
-                    lifecycle.observe_body(body, expected_len),
-                ));
+                return Ok(observe_local_response(&lifecycle, res));
             }
         };
 
@@ -946,6 +966,8 @@ mod tests {
     use super::*;
     use hyper_util::client::legacy::connect::HttpConnector;
     use std::sync::Mutex as StdMutex;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
     use tokio_rustls::rustls::ServerConfig;
 
     #[derive(Default)]
@@ -1046,21 +1068,143 @@ mod tests {
         }
     }
 
-    fn build_proxy() -> InternalProxy<HttpConnector, CA, crate::NoopHandler, crate::NoopHandler> {
+    #[derive(Clone, Copy)]
+    struct LocalResponseHandler;
+
+    impl HttpHandler for LocalResponseHandler {
+        async fn handle_request(
+            &mut self,
+            _ctx: &HttpContext,
+            _req: Request<Body>,
+        ) -> RequestOrResponse {
+            Response::builder()
+                .status(StatusCode::NOT_IMPLEMENTED)
+                .body(Body::empty())
+                .unwrap()
+                .into()
+        }
+    }
+
+    fn build_proxy_with_handler<H>(
+        http_handler: H,
+        observer: Option<Arc<dyn UpstreamLifecycleObserver>>,
+    ) -> InternalProxy<HttpConnector, CA, H, crate::NoopHandler>
+    where
+        H: HttpHandler,
+    {
         let (_task_owner, task_spawner) = ConnectionTaskOwner::new();
         InternalProxy {
             ca: Arc::new(CA),
             client: Client::builder(TokioExecutor::new()).build(HttpConnector::new()),
             server: ServerBuilder::new(TokioExecutor::new()),
-            http_handler: crate::NoopHandler::new(),
+            http_handler,
             websocket_handler: crate::NoopHandler::new(),
             websocket_connector: None,
             upstream_dialer: None,
-            upstream_lifecycle_observer: None,
+            upstream_lifecycle_observer: observer,
             next_operation_id: Arc::new(AtomicU64::new(1)),
             task_spawner,
             client_addr: "127.0.0.1:8080".parse().unwrap(),
         }
+    }
+
+    fn build_proxy() -> InternalProxy<HttpConnector, CA, crate::NoopHandler, crate::NoopHandler> {
+        build_proxy_with_handler(crate::NoopHandler::new(), None)
+    }
+
+    #[test]
+    fn local_501_response_is_one_failed_terminal() {
+        let observer = Arc::new(RecordingObserver::default());
+        let lifecycle = OperationLifecycle::new(
+            Some(observer.clone()),
+            12,
+            Uri::from_static("http://example.test/"),
+        );
+        let response = Response::builder()
+            .status(StatusCode::NOT_IMPLEMENTED)
+            .body(Body::empty())
+            .unwrap();
+
+        let response = observe_local_response(&lifecycle, response);
+        drop(response);
+
+        let events = observer.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].phase, UpstreamLifecyclePhase::RelayFailed);
+        assert_eq!(events[1].error_kind, Some(io::ErrorKind::Unsupported));
+    }
+
+    #[tokio::test]
+    async fn local_success_response_remains_completed() {
+        use http_body_util::BodyExt;
+
+        let observer = Arc::new(RecordingObserver::default());
+        let lifecycle = OperationLifecycle::new(
+            Some(observer.clone()),
+            13,
+            Uri::from_static("http://example.test/"),
+        );
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .body(Body::from("ok"))
+            .unwrap();
+
+        let body = observe_local_response(&lifecycle, response).into_body();
+        assert_eq!(body.collect().await.unwrap().to_bytes().as_ref(), b"ok");
+
+        let events = observer.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].phase, UpstreamLifecyclePhase::RelayCompleted);
+        assert_eq!(events[1].error_kind, None);
+    }
+
+    #[tokio::test]
+    async fn local_501_response_exits_connection_without_task_leak() {
+        let observer = Arc::new(RecordingObserver::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let proxy = build_proxy_with_handler(
+            LocalResponseHandler,
+            Some(observer.clone() as Arc<dyn UpstreamLifecycleObserver>),
+        );
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            proxy
+                .serve_stream(
+                    TokioIo::new(stream),
+                    Scheme::HTTP,
+                    "example.test".parse().unwrap(),
+                )
+                .await
+        });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(
+                b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut response),
+        )
+        .await
+        .expect("local response must finish without hanging")
+        .unwrap();
+
+        assert!(response.starts_with(b"HTTP/1.1 501 Not Implemented"));
+        tokio::time::timeout(std::time::Duration::from_secs(1), server)
+            .await
+            .expect("connection task must exit after local response")
+            .unwrap()
+            .unwrap();
+
+        let events = observer.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].phase, UpstreamLifecyclePhase::RelayFailed);
+        assert_eq!(events[1].error_kind, Some(io::ErrorKind::Unsupported));
     }
 
     mod bad_request {
