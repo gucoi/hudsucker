@@ -1,3 +1,4 @@
+mod informational;
 mod internal;
 
 pub mod builder;
@@ -13,6 +14,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as ServerBuilder,
 };
+use informational::{InformationalIo, InformationalQueue};
 use internal::{ConnectionTaskOwner, InternalProxy};
 use std::{
     error::Error as StdError,
@@ -156,8 +158,9 @@ where
 
                     shutdown.spawn_task_fn(move |guard| async move {
                         let (task_owner, task_spawner) = ConnectionTaskOwner::new();
+                        let informational_queue = Arc::new(InformationalQueue::default());
                         let conn = server.serve_connection_with_upgrades(
-                            TokioIo::new(tcp),
+                            InformationalIo::new(TokioIo::new(tcp), informational_queue.clone()),
                             service_fn(|req| {
                                 InternalProxy {
                                     ca: Arc::clone(&ca),
@@ -171,6 +174,7 @@ where
                                     next_operation_id: next_operation_id.clone(),
                                     task_spawner: task_spawner.clone(),
                                     client_addr,
+                                    informational_queue: Some(informational_queue.clone()),
                                 }
                                 .proxy(req)
                             }),
@@ -240,6 +244,7 @@ where
         });
 
         let (task_owner, task_spawner) = ConnectionTaskOwner::new();
+        let informational_queue = Arc::new(InformationalQueue::default());
         let internal = InternalProxy {
             ca: self.ca,
             client,
@@ -252,11 +257,12 @@ where
             next_operation_id: Arc::new(AtomicU64::new(1)),
             task_spawner,
             client_addr,
+            informational_queue: Some(informational_queue.clone()),
         };
 
         let result = server
             .serve_connection_with_upgrades(
-                TokioIo::new(stream),
+                InformationalIo::new(TokioIo::new(stream), informational_queue),
                 service_fn(|req| internal.clone().proxy(req)),
             )
             .await;

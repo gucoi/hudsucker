@@ -1,3 +1,4 @@
+use super::informational::{InformationalIo, InformationalQueue, encode};
 use crate::{
     BoxedUpstreamStream, HttpContext, HttpHandler, RequestOrResponse, UpstreamDialer,
     UpstreamLifecycleEvent, UpstreamLifecycleObserver, UpstreamLifecyclePhase,
@@ -293,6 +294,10 @@ fn response_body_len(response: &Response<Body>) -> Option<u64> {
         .ok()
 }
 
+fn downstream_supports_informational(version: hyper::Version) -> bool {
+    matches!(version, hyper::Version::HTTP_10 | hyper::Version::HTTP_11)
+}
+
 fn local_response_error_kind(status: StatusCode) -> Option<io::ErrorKind> {
     if status == StatusCode::NOT_IMPLEMENTED {
         Some(io::ErrorKind::Unsupported)
@@ -356,6 +361,7 @@ pub(crate) struct InternalProxy<C, CA, H, W> {
     pub next_operation_id: Arc<AtomicU64>,
     pub task_spawner: ConnectionTaskSpawner,
     pub client_addr: SocketAddr,
+    pub informational_queue: Option<Arc<InformationalQueue>>,
 }
 
 impl<C, CA, H, W> Clone for InternalProxy<C, CA, H, W>
@@ -377,6 +383,7 @@ where
             next_operation_id: self.next_operation_id.clone(),
             task_spawner: self.task_spawner.clone(),
             client_addr: self.client_addr,
+            informational_queue: self.informational_queue.clone(),
         }
     }
 }
@@ -454,6 +461,7 @@ where
         mut self,
         req: Request<Incoming>,
     ) -> Result<Response<Body>, Infallible> {
+        let downstream_version = req.version();
         let operation_id = self.next_operation_id();
         let lifecycle = OperationLifecycle::new(
             self.upstream_lifecycle_observer.clone(),
@@ -482,9 +490,22 @@ where
         } else if hyper_tungstenite::is_upgrade_request(&req) {
             Ok(self.upgrade_websocket(req, lifecycle))
         } else {
+            let mut req = normalize_request(req);
+            if downstream_supports_informational(downstream_version) {
+                if let Some(queue) = &self.informational_queue {
+                    let queue = queue.clone();
+                    let wire_version = downstream_version;
+                    hyper::ext::on_informational(&mut req, move |res| {
+                        if let Some(bytes) = encode(res.status(), wire_version, res.headers()) {
+                            queue.push(bytes);
+                        }
+                    });
+                }
+            }
+
             let res = self
                 .client
-                .request(normalize_request(req))
+                .request(req)
                 .instrument(info_span!("proxy_request"))
                 .await;
 
@@ -903,7 +924,7 @@ where
 
     #[instrument(skip_all)]
     async fn serve_stream<I>(
-        self,
+        mut self,
         stream: I,
         scheme: Scheme,
         authority: Authority,
@@ -911,6 +932,8 @@ where
     where
         I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
     {
+        let informational_queue = Arc::new(InformationalQueue::default());
+        self.informational_queue = Some(informational_queue.clone());
         let service = service_fn(|mut req| {
             if req.version() == hyper::Version::HTTP_10 || req.version() == hyper::Version::HTTP_11
             {
@@ -930,7 +953,10 @@ where
         });
 
         self.server
-            .serve_connection_with_upgrades(stream, service)
+            .serve_connection_with_upgrades(
+                InformationalIo::new(stream, informational_queue),
+                service,
+            )
             .await
     }
 }
@@ -1105,11 +1131,19 @@ mod tests {
             next_operation_id: Arc::new(AtomicU64::new(1)),
             task_spawner,
             client_addr: "127.0.0.1:8080".parse().unwrap(),
+            informational_queue: None,
         }
     }
 
     fn build_proxy() -> InternalProxy<HttpConnector, CA, crate::NoopHandler, crate::NoopHandler> {
         build_proxy_with_handler(crate::NoopHandler::new(), None)
+    }
+
+    #[test]
+    fn informational_callback_is_h1_only() {
+        assert!(downstream_supports_informational(hyper::Version::HTTP_10));
+        assert!(downstream_supports_informational(hyper::Version::HTTP_11));
+        assert!(!downstream_supports_informational(hyper::Version::HTTP_2));
     }
 
     #[test]
@@ -1205,6 +1239,99 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].phase, UpstreamLifecyclePhase::RelayFailed);
         assert_eq!(events[1].error_kind, Some(io::ErrorKind::Unsupported));
+    }
+
+    #[tokio::test]
+    async fn forwards_informational_response_before_one_final_terminal() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request)
+                .await
+                .unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"
+                        .as_slice(),
+                )
+                .await
+                .unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+
+        let observer = Arc::new(RecordingObserver::default());
+        let proxy = build_proxy_with_handler(
+            crate::NoopHandler::new(),
+            Some(observer.clone() as Arc<dyn UpstreamLifecycleObserver>),
+        );
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = proxy_listener.accept().await.unwrap();
+            proxy
+                .serve_stream(
+                    TokioIo::new(stream),
+                    Scheme::HTTP,
+                    upstream_addr.to_string().parse().unwrap(),
+                )
+                .await
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: upstream.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut response),
+        )
+        .await
+        .expect("informational response relay must finish")
+        .unwrap();
+
+        let first = response
+            .windows(b"HTTP/1.1 103 Early Hints".len())
+            .position(|window| window == b"HTTP/1.1 103 Early Hints")
+            .unwrap();
+        let final_response = response
+            .windows(b"HTTP/1.1 200 OK".len())
+            .position(|window| window == b"HTTP/1.1 200 OK")
+            .unwrap();
+        assert!(first < final_response);
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), server)
+            .await
+            .expect("proxy connection must finish")
+            .unwrap()
+            .unwrap();
+        upstream.await.unwrap();
+
+        let events = observer.0.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event.phase,
+                        UpstreamLifecyclePhase::RelayCompleted
+                            | UpstreamLifecyclePhase::RelayFailed
+                            | UpstreamLifecyclePhase::Cancelled
+                    )
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            events.last().unwrap().phase,
+            UpstreamLifecyclePhase::RelayCompleted
+        );
     }
 
     mod bad_request {
