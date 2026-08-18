@@ -50,6 +50,27 @@ pub use rcgen;
 pub use tokio_rustls::rustls;
 pub use tokio_tungstenite;
 
+/// A non-sensitive marker for a response synthesized by the local proxy.
+///
+/// Embedding applications can attach this extension to a locally generated
+/// response so the proxy lifecycle records the response as a failed relay.
+/// Upstream HTTP error responses must not attach this marker: they completed
+/// the transport successfully and remain ordinary responses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalResponseFailure(io::ErrorKind);
+
+impl LocalResponseFailure {
+    /// Create a local response failure marker from its bounded I/O category.
+    pub fn new(error_kind: io::ErrorKind) -> Self {
+        Self(error_kind)
+    }
+
+    /// Return the bounded I/O category carried by this marker.
+    pub fn error_kind(self) -> io::ErrorKind {
+        self.0
+    }
+}
+
 /// A boxed upstream stream supplied by the embedding application.
 pub trait UpstreamStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 

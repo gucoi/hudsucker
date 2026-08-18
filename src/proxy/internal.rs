@@ -1,7 +1,7 @@
 use super::informational::{InformationalIo, InformationalQueue, encode};
 use crate::{
-    BoxedUpstreamStream, HttpContext, HttpHandler, RequestOrResponse, UpstreamDialer,
-    UpstreamLifecycleEvent, UpstreamLifecycleObserver, UpstreamLifecyclePhase,
+    BoxedUpstreamStream, HttpContext, HttpHandler, LocalResponseFailure, RequestOrResponse,
+    UpstreamDialer, UpstreamLifecycleEvent, UpstreamLifecycleObserver, UpstreamLifecyclePhase,
     UpstreamRouteMetadata, WebSocketContext, WebSocketHandler,
     body::{Body, BodyTerminal},
     certificate_authority::CertificateAuthority,
@@ -298,6 +298,13 @@ fn downstream_supports_informational(version: hyper::Version) -> bool {
     matches!(version, hyper::Version::HTTP_10 | hyper::Version::HTTP_11)
 }
 
+fn response_failure_marker(response: &mut Response<Body>) -> Option<io::ErrorKind> {
+    response
+        .extensions_mut()
+        .remove::<LocalResponseFailure>()
+        .map(LocalResponseFailure::error_kind)
+}
+
 fn local_response_error_kind(status: StatusCode) -> Option<io::ErrorKind> {
     if status == StatusCode::NOT_IMPLEMENTED {
         Some(io::ErrorKind::Unsupported)
@@ -310,11 +317,26 @@ fn local_response_error_kind(status: StatusCode) -> Option<io::ErrorKind> {
     }
 }
 
-fn observe_local_response(
+fn observe_request_local_response(
     lifecycle: &OperationLifecycle,
-    response: Response<Body>,
+    mut response: Response<Body>,
 ) -> Response<Body> {
-    if let Some(error_kind) = local_response_error_kind(response.status()) {
+    if let Some(error_kind) = response_failure_marker(&mut response)
+        .or_else(|| local_response_error_kind(response.status()))
+    {
+        lifecycle.failed(Some(error_kind));
+    }
+
+    let expected_len = response_body_len(&response);
+    let (parts, body) = response.into_parts();
+    Response::from_parts(parts, lifecycle.observe_body(body, expected_len))
+}
+
+fn observe_handled_response(
+    lifecycle: &OperationLifecycle,
+    mut response: Response<Body>,
+) -> Response<Body> {
+    if let Some(error_kind) = response_failure_marker(&mut response) {
         lifecycle.failed(Some(error_kind));
     }
 
@@ -481,7 +503,7 @@ where
                 req
             }
             RequestOrResponse::Response(res) => {
-                return Ok(observe_local_response(&lifecycle, res));
+                return Ok(observe_request_local_response(&lifecycle, res));
             }
         };
 
@@ -517,12 +539,7 @@ where
                         .handle_response(&ctx, res.map(Body::from))
                         .instrument(info_span!("handle_response"))
                         .await;
-                    let expected_len = response_body_len(&res);
-                    let (parts, body) = res.into_parts();
-                    Ok(Response::from_parts(
-                        parts,
-                        lifecycle.observe_body(body, expected_len),
-                    ))
+                    Ok(observe_handled_response(&lifecycle, res))
                 }
                 Err(err) => {
                     lifecycle.failed(error_chain_io_kind(&err));
@@ -1147,7 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn local_501_response_is_one_failed_terminal() {
+    fn request_local_generic_upgrade_501_is_failed() {
         let observer = Arc::new(RecordingObserver::default());
         let lifecycle = OperationLifecycle::new(
             Some(observer.clone()),
@@ -1159,8 +1176,7 @@ mod tests {
             .body(Body::empty())
             .unwrap();
 
-        let response = observe_local_response(&lifecycle, response);
-        drop(response);
+        drop(observe_request_local_response(&lifecycle, response));
 
         let events = observer.0.lock().unwrap();
         assert_eq!(events.len(), 2);
@@ -1168,8 +1184,65 @@ mod tests {
         assert_eq!(events[1].error_kind, Some(io::ErrorKind::Unsupported));
     }
 
+    #[test]
+    fn request_local_4xx_responses_are_failed() {
+        for (operation_id, status) in [
+            (13, StatusCode::FORBIDDEN),
+            (14, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let observer = Arc::new(RecordingObserver::default());
+            let lifecycle = OperationLifecycle::new(
+                Some(observer.clone()),
+                operation_id,
+                Uri::from_static("http://example.test/"),
+            );
+            let response = Response::builder()
+                .status(status)
+                .body(Body::empty())
+                .unwrap();
+
+            drop(observe_request_local_response(&lifecycle, response));
+
+            let events = observer.0.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].phase, UpstreamLifecyclePhase::RelayFailed);
+            assert_eq!(events[1].error_kind, Some(io::ErrorKind::InvalidInput));
+        }
+    }
+
+    #[test]
+    fn marked_local_502_response_is_failed_and_marker_is_consumed() {
+        let observer = Arc::new(RecordingObserver::default());
+        let lifecycle = OperationLifecycle::new(
+            Some(observer.clone()),
+            12,
+            Uri::from_static("http://example.test/"),
+        );
+        let mut response = Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .body(Body::empty())
+            .unwrap();
+        response
+            .extensions_mut()
+            .insert(LocalResponseFailure::new(io::ErrorKind::TimedOut));
+
+        let response = observe_handled_response(&lifecycle, response);
+        assert!(
+            response
+                .extensions()
+                .get::<LocalResponseFailure>()
+                .is_none()
+        );
+        drop(response);
+
+        let events = observer.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].phase, UpstreamLifecyclePhase::RelayFailed);
+        assert_eq!(events[1].error_kind, Some(io::ErrorKind::TimedOut));
+    }
+
     #[tokio::test]
-    async fn local_success_response_remains_completed() {
+    async fn unmarked_upstream_502_response_remains_completed() {
         use http_body_util::BodyExt;
 
         let observer = Arc::new(RecordingObserver::default());
@@ -1179,17 +1252,50 @@ mod tests {
             Uri::from_static("http://example.test/"),
         );
         let response = Response::builder()
-            .status(StatusCode::OK)
-            .body(Body::from("ok"))
+            .status(StatusCode::BAD_GATEWAY)
+            .body(Body::from("upstream error"))
             .unwrap();
 
-        let body = observe_local_response(&lifecycle, response).into_body();
-        assert_eq!(body.collect().await.unwrap().to_bytes().as_ref(), b"ok");
+        let body = observe_handled_response(&lifecycle, response).into_body();
+        assert_eq!(
+            body.collect().await.unwrap().to_bytes().as_ref(),
+            b"upstream error"
+        );
 
         let events = observer.0.lock().unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].phase, UpstreamLifecyclePhase::RelayCompleted);
         assert_eq!(events[1].error_kind, None);
+    }
+
+    #[tokio::test]
+    async fn body_terminal_cannot_override_marked_local_failure() {
+        use http_body_util::BodyExt;
+
+        let observer = Arc::new(RecordingObserver::default());
+        let lifecycle = OperationLifecycle::new(
+            Some(observer.clone()),
+            14,
+            Uri::from_static("http://example.test/"),
+        );
+        let mut response = Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .body(Body::from("local failure"))
+            .unwrap();
+        response
+            .extensions_mut()
+            .insert(LocalResponseFailure::new(io::ErrorKind::Other));
+
+        let body = observe_handled_response(&lifecycle, response).into_body();
+        assert_eq!(
+            body.collect().await.unwrap().to_bytes().as_ref(),
+            b"local failure"
+        );
+
+        let events = observer.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].phase, UpstreamLifecyclePhase::RelayFailed);
+        assert_eq!(events[1].error_kind, Some(io::ErrorKind::Other));
     }
 
     #[tokio::test]
