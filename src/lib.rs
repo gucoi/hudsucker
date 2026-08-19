@@ -36,7 +36,13 @@ pub mod certificate_authority;
 
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use hyper::{Request, Response, StatusCode, Uri};
-use std::{error::Error as StdError, future::Future, io, net::SocketAddr, pin::Pin};
+use std::{
+    error::Error as StdError,
+    future::Future,
+    io,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tracing::error;
 
@@ -85,6 +91,12 @@ pub type UpstreamDialFuture =
 pub struct UpstreamRouteMetadata {
     pub route: String,
     pub attempts: usize,
+    /// The peer address observed by the product-owned upstream dialer.
+    ///
+    /// Hudsucker does not resolve logical targets itself. A domain target
+    /// remains unknown when the embedding application cannot observe the
+    /// address selected by its outbound engine.
+    pub target_ip: Option<IpAddr>,
 }
 
 /// A route-aware upstream stream and its selected product route.
@@ -128,6 +140,14 @@ pub struct UpstreamLifecycleEvent {
     pub uri: Uri,
     pub phase: UpstreamLifecyclePhase,
     pub route: Option<UpstreamRouteMetadata>,
+    /// Client-to-upstream body or relay payload bytes observed so far.
+    ///
+    /// HTTP/MITM values count only DATA body frames after product handlers;
+    /// CONNECT values come from `copy_bidirectional`; WebSocket values count
+    /// forwarded message payloads, including control-frame payloads.
+    pub bytes_up: u64,
+    /// Upstream-to-client body or relay payload bytes observed so far.
+    pub bytes_down: u64,
     pub error_kind: Option<io::ErrorKind>,
 }
 

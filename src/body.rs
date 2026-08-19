@@ -1,9 +1,9 @@
 use crate::Error;
 use futures::{Stream, TryStream, TryStreamExt};
-use http_body_util::{Collected, Empty, Full, StreamBody, combinators::BoxBody};
+use http_body_util::{combinators::BoxBody, Collected, Empty, Full, StreamBody};
 use hyper::{
-    Request, Response,
     body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
+    Request, Response,
 };
 use std::{fmt, pin::Pin, sync::Arc, task::Poll};
 
@@ -16,6 +16,7 @@ pub(crate) enum BodyTerminal {
 
 struct BodyObserver {
     callback: Option<Arc<dyn Fn(BodyTerminal) + Send + Sync>>,
+    data_callback: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     remaining: Option<u64>,
 }
 
@@ -35,6 +36,9 @@ impl BodyObserver {
     }
 
     fn observe_data(&mut self, len: usize) {
+        if let Some(callback) = &self.data_callback {
+            callback(len);
+        }
         if let Some(remaining) = &mut self.remaining {
             *remaining = remaining.saturating_sub(len as u64);
             if *remaining == 0 {
@@ -129,6 +133,7 @@ impl Body {
         self.with_terminal_observer_and_expected_len(expected, callback)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_terminal_observer_and_expected_len(
         mut self,
         expected: Option<u64>,
@@ -139,9 +144,27 @@ impl Body {
         } else {
             self.observer = Some(BodyObserver {
                 callback: Some(Arc::new(callback)),
+                data_callback: None,
                 remaining: expected,
             });
         }
+        self
+    }
+
+    pub(crate) fn with_data_observer_and_terminal_observer(
+        mut self,
+        expected: Option<u64>,
+        data_callback: impl Fn(usize) + Send + Sync + 'static,
+        terminal_callback: impl Fn(BodyTerminal) + Send + Sync + 'static,
+    ) -> Self {
+        // Keep the observer installed for an end-stream body. A Full body
+        // may still yield one DATA frame, and counting at poll_frame records
+        // only bytes actually forwarded to the next body consumer.
+        self.observer = Some(BodyObserver {
+            callback: Some(Arc::new(terminal_callback)),
+            data_callback: Some(Arc::new(data_callback)),
+            remaining: expected,
+        });
         self
     }
 }
@@ -373,6 +396,51 @@ mod tests {
             observed.lock().unwrap().push(terminal);
         });
         assert_eq!(body.collect().await.unwrap().to_bytes(), "ok");
+        assert_eq!(
+            terminals.lock().unwrap().as_slice(),
+            &[BodyTerminal::Completed]
+        );
+    }
+
+    #[tokio::test]
+    async fn data_observer_counts_only_data_frames() {
+        let bytes = Arc::new(Mutex::new(0usize));
+        let observed = bytes.clone();
+        let terminals = Arc::new(Mutex::new(Vec::new()));
+        let terminal_observed = terminals.clone();
+        let body = Body::from_frame_stream(futures::stream::iter([
+            Ok::<_, Error>(Frame::data(Bytes::from_static(b"hello"))),
+            Ok(Frame::trailers(HeaderMap::new())),
+        ]))
+        .with_data_observer_and_terminal_observer(
+            None,
+            move |len| *observed.lock().unwrap() += len,
+            move |terminal| terminal_observed.lock().unwrap().push(terminal),
+        );
+
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "hello");
+        assert_eq!(*bytes.lock().unwrap(), 5);
+        assert_eq!(
+            terminals.lock().unwrap().as_slice(),
+            &[BodyTerminal::Completed]
+        );
+    }
+
+    #[tokio::test]
+    async fn data_observer_counts_full_body_before_terminal_completion() {
+        let bytes = Arc::new(Mutex::new(0usize));
+        let observed = bytes.clone();
+        let terminals = Arc::new(Mutex::new(Vec::new()));
+        let terminal_observed = terminals.clone();
+        let body = Body::from(Bytes::from_static(b"hello"))
+            .with_data_observer_and_terminal_observer(
+                Some(5),
+                move |len| *observed.lock().unwrap() += len,
+                move |terminal| terminal_observed.lock().unwrap().push(terminal),
+            );
+
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "hello");
+        assert_eq!(*bytes.lock().unwrap(), 5);
         assert_eq!(
             terminals.lock().unwrap().as_slice(),
             &[BodyTerminal::Completed]

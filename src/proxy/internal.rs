@@ -1,21 +1,21 @@
-use super::informational::{InformationalIo, InformationalQueue, encode};
+use super::informational::{encode, InformationalIo, InformationalQueue};
 use crate::{
-    BoxedUpstreamStream, HttpContext, HttpHandler, LocalResponseFailure, RequestOrResponse,
-    UpstreamDialer, UpstreamLifecycleEvent, UpstreamLifecycleObserver, UpstreamLifecyclePhase,
-    UpstreamRouteMetadata, WebSocketContext, WebSocketHandler,
     body::{Body, BodyTerminal},
     certificate_authority::CertificateAuthority,
     rewind::{ArrayPrefix, Rewind},
     tee::Tee,
+    BoxedUpstreamStream, HttpContext, HttpHandler, LocalResponseFailure, RequestOrResponse,
+    UpstreamDialer, UpstreamLifecycleEvent, UpstreamLifecycleObserver, UpstreamLifecyclePhase,
+    UpstreamRouteMetadata, WebSocketContext, WebSocketHandler,
 };
 use futures::{Sink, Stream, StreamExt};
 use http::uri::{Authority, Scheme};
 use hyper::{
-    Method, Request, Response, StatusCode, Uri, body::Incoming, header::Entry, service::service_fn,
-    upgrade::Upgraded,
+    body::Incoming, header::Entry, service::service_fn, upgrade::Upgraded, Method, Request,
+    Response, StatusCode, Uri,
 };
 use hyper_util::{
-    client::legacy::{Client, connect::Connect},
+    client::legacy::{connect::Connect, Client},
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as ServerBuilder,
 };
@@ -24,18 +24,20 @@ use std::{
     error::Error as StdError,
     io,
     net::SocketAddr,
+    pin::Pin,
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
+    task::{Context, Poll},
 };
 use tokio::{io::AsyncReadExt, net::TcpStream, sync::Notify, task::JoinHandle};
 use tokio_rustls::{LazyConfigAcceptor, StartHandshake};
 use tokio_tungstenite::{
-    Connector, WebSocketStream,
     tungstenite::{self, Message},
+    Connector, WebSocketStream,
 };
-use tracing::{Instrument, Span, error, info_span, instrument, warn};
+use tracing::{error, info_span, instrument, warn, Instrument, Span};
 
 fn bad_request() -> Response<Body> {
     Response::builder()
@@ -184,6 +186,8 @@ struct OperationState {
     operation_id: u64,
     uri: Mutex<Uri>,
     route: Mutex<Option<UpstreamRouteMetadata>>,
+    bytes_up: AtomicU64,
+    bytes_down: AtomicU64,
     terminal: AtomicBool,
 }
 
@@ -204,6 +208,8 @@ impl OperationLifecycle {
                 operation_id,
                 uri: Mutex::new(uri),
                 route: Mutex::new(None),
+                bytes_up: AtomicU64::new(0),
+                bytes_down: AtomicU64::new(0),
                 terminal: AtomicBool::new(false),
             }),
         };
@@ -227,6 +233,14 @@ impl OperationLifecycle {
         }
     }
 
+    fn add_bytes_up(&self, bytes: u64) {
+        self.state.bytes_up.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    fn add_bytes_down(&self, bytes: u64) {
+        self.state.bytes_down.fetch_add(bytes, Ordering::SeqCst);
+    }
+
     fn emit(&self, phase: UpstreamLifecyclePhase, error_kind: Option<io::ErrorKind>) {
         let Some(observer) = &self.state.observer else {
             return;
@@ -248,6 +262,8 @@ impl OperationLifecycle {
             uri,
             phase,
             route,
+            bytes_up: self.state.bytes_up.load(Ordering::SeqCst),
+            bytes_down: self.state.bytes_down.load(Ordering::SeqCst),
             error_kind,
         });
     }
@@ -271,21 +287,55 @@ impl OperationLifecycle {
         self.finish(UpstreamLifecyclePhase::RelayFailed, error_kind);
     }
 
-    fn observe_body(&self, body: Body, expected_len: Option<u64>) -> Body {
+    fn observe_response_body(&self, body: Body, expected_len: Option<u64>) -> Body {
         let lifecycle = self.clone();
-        body.with_terminal_observer_and_expected_len(expected_len, move |terminal| match terminal {
-            BodyTerminal::Completed => lifecycle.completed(),
-            BodyTerminal::Failed => lifecycle.failed(Some(io::ErrorKind::Other)),
-            BodyTerminal::Cancelled => lifecycle.finish(
-                UpstreamLifecyclePhase::Cancelled,
-                Some(io::ErrorKind::Interrupted),
-            ),
-        })
+        let byte_lifecycle = self.clone();
+        body.with_data_observer_and_terminal_observer(
+            expected_len,
+            move |bytes| byte_lifecycle.add_bytes_down(bytes as u64),
+            move |terminal| match terminal {
+                BodyTerminal::Completed => lifecycle.completed(),
+                BodyTerminal::Failed => lifecycle.failed(Some(io::ErrorKind::Other)),
+                BodyTerminal::Cancelled => lifecycle.finish(
+                    UpstreamLifecyclePhase::Cancelled,
+                    Some(io::ErrorKind::Interrupted),
+                ),
+            },
+        )
+    }
+
+    fn observe_request_body(&self, body: Body, expected_len: Option<u64>) -> Body {
+        let byte_lifecycle = self.clone();
+        let terminal_lifecycle = self.clone();
+        body.with_data_observer_and_terminal_observer(
+            expected_len,
+            move |bytes| byte_lifecycle.add_bytes_up(bytes as u64),
+            move |terminal| match terminal {
+                // A completed request body is not the terminal state of the
+                // HTTP operation. The response body owns successful completion.
+                BodyTerminal::Completed => {}
+                BodyTerminal::Failed => terminal_lifecycle.failed(Some(io::ErrorKind::Other)),
+                BodyTerminal::Cancelled => terminal_lifecycle.finish(
+                    UpstreamLifecyclePhase::Cancelled,
+                    Some(io::ErrorKind::Interrupted),
+                ),
+            },
+        )
     }
 }
 
 fn response_body_len(response: &Response<Body>) -> Option<u64> {
     response
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+fn request_body_len(request: &Request<Body>) -> Option<u64> {
+    request
         .headers()
         .get(hyper::header::CONTENT_LENGTH)?
         .to_str()
@@ -329,7 +379,7 @@ fn observe_request_local_response(
 
     let expected_len = response_body_len(&response);
     let (parts, body) = response.into_parts();
-    Response::from_parts(parts, lifecycle.observe_body(body, expected_len))
+    Response::from_parts(parts, lifecycle.observe_response_body(body, expected_len))
 }
 
 fn observe_handled_response(
@@ -342,7 +392,7 @@ fn observe_handled_response(
 
     let expected_len = response_body_len(&response);
     let (parts, body) = response.into_parts();
-    Response::from_parts(parts, lifecycle.observe_body(body, expected_len))
+    Response::from_parts(parts, lifecycle.observe_response_body(body, expected_len))
 }
 
 impl Drop for OperationState {
@@ -364,6 +414,8 @@ impl Drop for OperationState {
                     uri,
                     phase: UpstreamLifecyclePhase::Cancelled,
                     route,
+                    bytes_up: self.bytes_up.load(Ordering::SeqCst),
+                    bytes_down: self.bytes_down.load(Ordering::SeqCst),
                     error_kind: Some(io::ErrorKind::Interrupted),
                 });
             }
@@ -500,7 +552,9 @@ where
         {
             RequestOrResponse::Request(req) => {
                 lifecycle.set_uri(req.uri().clone());
-                req
+                let expected_len = request_body_len(&req);
+                let (parts, body) = req.into_parts();
+                Request::from_parts(parts, lifecycle.observe_request_body(body, expected_len))
             }
             RequestOrResponse::Response(res) => {
                 return Ok(observe_request_local_response(&lifecycle, res));
@@ -663,6 +717,10 @@ where
                                             &mut server,
                                         )
                                         .await;
+                                        if let Ok((bytes_up, bytes_down)) = &relay_result {
+                                            lifecycle.add_bytes_up(*bytes_up);
+                                            lifecycle.add_bytes_down(*bytes_down);
+                                        }
                                         match &relay_result {
                                             Ok(_) => lifecycle.completed(),
                                             Err(error) => lifecycle.failed(Some(error.kind())),
@@ -755,6 +813,10 @@ where
 
                             let relay_result =
                                 tokio::io::copy_bidirectional(&mut upgraded, &mut server).await;
+                            if let Ok((bytes_up, bytes_down)) = &relay_result {
+                                lifecycle.add_bytes_up(*bytes_up);
+                                lifecycle.add_bytes_down(*bytes_down);
+                            }
                             match &relay_result {
                                 Ok(_) => lifecycle.completed(),
                                 Err(error) => lifecycle.failed(Some(error.kind())),
@@ -906,6 +968,7 @@ where
 
         let (server_sink, server_stream) = server_socket.split();
         let (client_sink, client_stream) = client_socket.split();
+        let client_addr = self.client_addr;
 
         let InternalProxy {
             websocket_handler, ..
@@ -917,7 +980,11 @@ where
             websocket_handler.clone(),
             WebSocketContext::ServerToClient {
                 src: uri.clone(),
-                dst: self.client_addr,
+                dst: client_addr,
+            },
+            {
+                let lifecycle = lifecycle.clone();
+                move |bytes| lifecycle.add_bytes_down(bytes)
             },
         );
 
@@ -926,8 +993,12 @@ where
             server_sink,
             websocket_handler,
             WebSocketContext::ClientToServer {
-                src: self.client_addr,
+                src: client_addr,
                 dst: uri,
+            },
+            {
+                let lifecycle = lifecycle.clone();
+                move |bytes| lifecycle.add_bytes_up(bytes)
             },
         );
 
@@ -978,13 +1049,64 @@ where
     }
 }
 
+// WebSocket accounting measures the payload accepted by the forwarding sink.
+// Text, binary, ping, pong, close reason/code, and raw frame payloads all use
+// their wire payload length; frame headers and masking bytes are excluded.
+struct CountingSink<S> {
+    sink: S,
+    on_forward: Arc<dyn Fn(u64) + Send + Sync>,
+}
+
+fn websocket_payload_len(message: &Message) -> u64 {
+    match message {
+        Message::Text(data) => data.len() as u64,
+        Message::Binary(data) | Message::Ping(data) | Message::Pong(data) => data.len() as u64,
+        Message::Close(Some(frame)) => (2 + frame.reason.len()) as u64,
+        Message::Close(None) => 0,
+        Message::Frame(frame) => frame.len() as u64,
+    }
+}
+
+impl<S> Sink<Message> for CountingSink<S>
+where
+    S: Sink<Message, Error = tungstenite::Error> + Unpin,
+{
+    type Error = tungstenite::Error;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.sink).poll_ready(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+        let bytes = websocket_payload_len(&item);
+        let result = Pin::new(&mut self.sink).start_send(item);
+        if result.is_ok() {
+            (self.on_forward)(bytes);
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.sink).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.sink).poll_close(cx)
+    }
+}
+
 fn spawn_message_forwarder(
     stream: impl Stream<Item = Result<Message, tungstenite::Error>> + Unpin + Send + 'static,
     sink: impl Sink<Message, Error = tungstenite::Error> + Unpin + Send + 'static,
     handler: impl WebSocketHandler,
     ctx: WebSocketContext,
+    on_forward: impl Fn(u64) + Send + Sync + 'static,
 ) -> impl Future<Output = ()> + Send {
     let span = info_span!("message_forwarder", context = ?ctx);
+    let sink = CountingSink {
+        sink,
+        on_forward: Arc::new(on_forward),
+    };
     let fut = handler.handle_websocket(ctx, stream, sink);
     fut.instrument(span)
 }
@@ -1086,7 +1208,10 @@ mod tests {
         lifecycle.set_route(Some(UpstreamRouteMetadata {
             route: "Fallback-B".into(),
             attempts: 2,
+            target_ip: Some("203.0.113.9".parse().unwrap()),
         }));
+        lifecycle.add_bytes_up(11);
+        lifecycle.add_bytes_down(17);
         lifecycle.finish(UpstreamLifecyclePhase::RelayCompleted, None);
         lifecycle.finish(
             UpstreamLifecyclePhase::RelayFailed,
@@ -1101,6 +1226,52 @@ mod tests {
         assert_eq!(events[1].operation_id, 9);
         assert_eq!(events[1].route.as_ref().unwrap().route, "Fallback-B");
         assert_eq!(events[1].route.as_ref().unwrap().attempts, 2);
+        assert_eq!(
+            events[1].route.as_ref().unwrap().target_ip,
+            Some("203.0.113.9".parse().unwrap())
+        );
+        assert_eq!(events[0].bytes_up, 0);
+        assert_eq!(events[0].bytes_down, 0);
+        assert_eq!(events[1].bytes_up, 11);
+        assert_eq!(events[1].bytes_down, 17);
+    }
+
+    #[tokio::test]
+    async fn completed_request_body_waits_for_response_terminal() {
+        use http_body_util::BodyExt;
+
+        let observer = Arc::new(RecordingObserver::default());
+        let lifecycle = OperationLifecycle::new(
+            Some(observer.clone()),
+            10,
+            Uri::from_static("http://example.test/"),
+        );
+        let request = lifecycle.observe_request_body(Body::from("request"), Some(7));
+        request.collect().await.unwrap();
+        assert_eq!(observer.0.lock().unwrap().len(), 1);
+
+        lifecycle.set_route(Some(UpstreamRouteMetadata {
+            route: "DIRECT".into(),
+            attempts: 1,
+            target_ip: Some("192.0.2.10".parse().unwrap()),
+        }));
+        let response = lifecycle.observe_response_body(Body::from("ok"), Some(2));
+        response.collect().await.unwrap();
+
+        let events = observer.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].phase, UpstreamLifecyclePhase::RelayCompleted);
+        assert_eq!(events[1].bytes_up, 7);
+        assert_eq!(events[1].bytes_down, 2);
+        assert_eq!(events[1].route.as_ref().unwrap().route, "DIRECT");
+    }
+
+    #[test]
+    fn websocket_payload_accounting_includes_control_payload_and_excludes_headers() {
+        assert_eq!(websocket_payload_len(&Message::text("hello")), 5);
+        assert_eq!(websocket_payload_len(&Message::binary(vec![1, 2, 3])), 3);
+        assert_eq!(websocket_payload_len(&Message::Ping(vec![1, 2].into())), 2);
+        assert_eq!(websocket_payload_len(&Message::Close(None)), 0);
     }
 
     struct CA;
@@ -1227,12 +1398,10 @@ mod tests {
             .insert(LocalResponseFailure::new(io::ErrorKind::TimedOut));
 
         let response = observe_handled_response(&lifecycle, response);
-        assert!(
-            response
-                .extensions()
-                .get::<LocalResponseFailure>()
-                .is_none()
-        );
+        assert!(response
+            .extensions()
+            .get::<LocalResponseFailure>()
+            .is_none());
         drop(response);
 
         let events = observer.0.lock().unwrap();
